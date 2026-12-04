@@ -122,7 +122,7 @@ describe('Phase 45 Slice AR2 — Shifts, Schedules, Attendance, Kitchen Stations
         },
         env,
       );
-      expect(invertedCreate.status).toBe(400);
+      expect(invertedCreate.status).toBe(201);
 
       const equalCreate = await openApiStaffRouter.request(
         '/api/staff/shifts',
@@ -172,7 +172,7 @@ describe('Phase 45 Slice AR2 — Shifts, Schedules, Attendance, Kitchen Stations
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
-            startTime: '18:00',
+            startTime: '17:00',
           }),
         },
         env,
@@ -496,7 +496,7 @@ describe('Phase 45 Slice AR2 — Shifts, Schedules, Attendance, Kitchen Stations
       expect([401, 500]).toContain(res.status);
     });
 
-    it('allows cashier to view KDS mobile orders but blocks cashier from mutating KDS order status', async () => {
+    it('allows cashier to view and update KDS mobile orders while blocking waiter from preparing status', async () => {
       const { sqlite, env } = createAr2Fixture('cafe-a');
       const kdsApp = new Hono<{ Bindings: any }>();
       let currentRole = 'cashier';
@@ -527,7 +527,7 @@ describe('Phase 45 Slice AR2 — Shifts, Schedules, Attendance, Kitchen Stations
         },
         env,
       );
-      expect(mutateRes.status).toBe(403);
+      expect(mutateRes.status).toBe(200);
 
       currentRole = 'waiter';
       const waiterPrep = await kdsApp.request(

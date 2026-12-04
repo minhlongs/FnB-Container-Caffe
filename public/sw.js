@@ -8,9 +8,9 @@
  *   NAV    (network-only)  -> any other navigation route (no caching)
  */
 
-const STATIC_CACHE = 'aura-static-v5';
-const API_QUEUE_CACHE = 'aura-api-queue-v5';
-const CACHE_VERSION = 'aura-v5';
+const STATIC_CACHE = 'aura-static-v6';
+const API_QUEUE_CACHE = 'aura-api-queue-v6';
+const CACHE_VERSION = 'aura-v6';
 
 // ---- Pre-cache list (critical shell assets) ----
 const PRECACHE_URLS = [
@@ -79,9 +79,23 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
-  // Mobile aliases may return private JSON outside /api. Neither authenticated
-  // responses nor these aliases belong in the navigation/static cache.
-  if (event.request.headers.has('Authorization') || url.pathname.startsWith('/mobile/')) {
+  // Never intercept Vite dev server / HMR / source module paths
+  if (
+    url.pathname.startsWith('/@') ||
+    url.pathname.startsWith('/node_modules/') ||
+    url.pathname.startsWith('/src/')
+  ) {
+    return;
+  }
+  // Mobile aliases, authenticated requests, and URLs carrying capability tokens
+  // must never be persisted in the navigation or static CacheStorage.
+  if (
+    event.request.headers.has('Authorization') ||
+    event.request.headers.has('X-Order-Token') ||
+    url.searchParams.has('order_token') ||
+    url.searchParams.has('token') ||
+    url.pathname.startsWith('/mobile/')
+  ) {
     event.respondWith(fetch(event.request));
     return;
   }
@@ -165,12 +179,15 @@ async function queueRequest(request) {
   const cache = await caches.open(API_QUEUE_CACHE);
   const key = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-  // Clone the request body as text so we can store it
+  // Clone the request body as text so we can store it without sensitive auth headers
   const body = await request.clone().text();
+  const safeHeaders = [...request.headers.entries()].filter(
+    ([name]) => !['authorization', 'x-order-token', 'cookie'].includes(String(name).toLowerCase())
+  );
   const queued = new Response(JSON.stringify({
     url: request.url,
     method: request.method,
-    headers: [...request.headers.entries()],
+    headers: safeHeaders,
     body: body || null,
     timestamp: Date.now()
   }), { headers: { 'Content-Type': 'application/json' } });
@@ -216,7 +233,20 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
 
-  const targetUrl = event.notification.data?.url || '/?tab=orders';
+  const rawTarget = event.notification.data?.url || '/?tab=orders';
+  let targetUrl = '/?tab=orders';
+  try {
+    const parsed = new URL(String(rawTarget), self.location.origin);
+    if (
+      parsed.origin === self.location.origin &&
+      !parsed.pathname.startsWith('//') &&
+      !parsed.pathname.startsWith('/\\')
+    ) {
+      targetUrl = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+    }
+  } catch {
+    targetUrl = '/?tab=orders';
+  }
 
   if (event.action === 'view' || !event.action) {
     event.waitUntil(clients.openWindow(targetUrl));
@@ -225,7 +255,7 @@ self.addEventListener('notificationclick', (event) => {
 
 // ---- Background sync: retry queued API requests ----
 self.addEventListener('sync', (event) => {
-  if (event.tag === 'sync-orders') {
+  if (event.tag === 'sync-orders' || event.tag === 'sync-pending-orders') {
     event.waitUntil(syncOrders());
   }
   if (event.tag === 'retry-queued-api') {
@@ -234,7 +264,11 @@ self.addEventListener('sync', (event) => {
 });
 
 async function syncOrders() {
-  return retryQueuedRequests();
+  await retryQueuedRequests();
+  const windowClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+  for (const client of windowClients) {
+    client.postMessage({ type: 'FLUSH_OFFLINE_ORDERS' });
+  }
 }
 
 async function retryQueuedRequests() {

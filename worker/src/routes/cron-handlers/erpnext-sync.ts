@@ -1,7 +1,9 @@
 import { createLogger } from '../../middleware/logger';
 import { resolvePilotStore } from '../../middleware/tenant';
 import { syncOrderToERPNext } from '../../tree/erpnext/sync.js';
-import { createErpnextProductClient } from '../../clients/erpnext-product-client';
+import { ErpnextClient } from '../../clients/erpnext-client';
+import { createErpnextProductClient, ErpnextProductClient } from '../../clients/erpnext-product-client';
+import { resolveTenantErpnextCredentialsDetailed } from '../../lib/erpnext-credentials';
 
 const MAX_RETRIES = 3;
 const log = createLogger({ route: 'cron:erpnext' });
@@ -52,46 +54,11 @@ function matchesQueueTenant(row: Record<string, unknown>, activeTenant: string):
 async function resolveTenantErpnextCredentials(
   env: Record<string, unknown>,
   targetTenant: string,
-): Promise<{ url: string; key: string; secret: string } | null> {
-  const erpEnv = env as { ERPNEXT_URL?: string; ERPNEXT_API_KEY?: string; ERPNEXT_API_SECRET?: string };
-  const kv = env.AUTH_KV as { get?: (_key: string) => Promise<string | null> } | undefined;
-  const normalizedTenant = !targetTenant || targetTenant === '*' ? 'default' : targetTenant.trim();
-
-  if (kv && typeof kv.get === 'function') {
-    try {
-      const [kvUrl, kvKey, kvSecret] = await Promise.all([
-        kv.get(`erpnext:${normalizedTenant}:api_url`),
-        kv.get(`erpnext:${normalizedTenant}:api_key`),
-        kv.get(`erpnext:${normalizedTenant}:api_secret`),
-      ]);
-      if (kvUrl && kvKey && kvSecret) {
-        return { url: kvUrl, key: kvKey, secret: kvSecret };
-      }
-      if (normalizedTenant === 'default') {
-        const [defUrl, defKey, defSecret] = await Promise.all([
-          kv.get('erpnext:api_url'),
-          kv.get('erpnext:api_key'),
-          kv.get('erpnext:api_secret'),
-        ]);
-        if (defUrl && defKey && defSecret) {
-          return { url: defUrl, key: defKey, secret: defSecret };
-        }
-      }
-    } catch {
-      // Fall through to env credentials check
-    }
-  }
-
-  if (normalizedTenant === 'default' || !kv || typeof kv.get !== 'function') {
-    const url = erpEnv.ERPNEXT_URL || '';
-    const key = erpEnv.ERPNEXT_API_KEY || '';
-    const secret = erpEnv.ERPNEXT_API_SECRET || '';
-    if (url && key && secret) {
-      return { url, key, secret };
-    }
-  }
-
-  return null;
+): Promise<{ url: string; key: string; secret: string; decryptFailed?: false } | { url?: undefined; key?: undefined; secret?: undefined; decryptFailed: true } | null> {
+  const result = await resolveTenantErpnextCredentialsDetailed(env, targetTenant);
+  if (!result.credentials) return result.decryptFailed ? { decryptFailed: true } : null;
+  const creds = result.credentials;
+  return { url: creds.url, key: creds.apiKey, secret: creds.apiSecret };
 }
 
 export async function processErpnextRetryQueue(
@@ -114,9 +81,10 @@ export async function processErpnextRetryQueue(
   }
 
   const kv = env.AUTH_KV as { get?: (key: string) => Promise<string | null> } | undefined;
-  const baseCreds = activeTenant !== '*'
+  const baseCredsResult = activeTenant !== '*'
     ? await resolveTenantErpnextCredentials(env, activeTenant)
     : await resolveTenantErpnextCredentials(env, 'default');
+  const baseCreds = baseCredsResult && !baseCredsResult.decryptFailed ? baseCredsResult : null;
 
   if (activeTenant !== '*' && !baseCreds) {
     log.info('ERPNext not configured, skipping retry queue');
@@ -138,7 +106,7 @@ export async function processErpnextRetryQueue(
              FROM erpnext_sync_queue q
              LEFT JOIN orders o ON q.entity_type = 'order' AND o.id = q.entity_id
              WHERE q.status = 'pending'
-               AND (q.next_retry_at IS NULL OR q.next_retry_at <= datetime('now'))
+               AND (q.next_retry_at IS NULL OR datetime(q.next_retry_at) <= datetime('now'))
                AND COALESCE(NULLIF(TRIM(q.tenant_id), ''), COALESCE(NULLIF(TRIM(o.tenant_id), ''), 'default')) = ?
              ORDER BY q.created_at ASC
              LIMIT 50`
@@ -153,7 +121,7 @@ export async function processErpnextRetryQueue(
               `SELECT id, entity_type, entity_id, action, payload, attempts, next_retry_at, tenant_id
                FROM erpnext_sync_queue
                WHERE status = 'pending'
-                 AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                 AND (next_retry_at IS NULL OR datetime(next_retry_at) <= datetime('now'))
                  AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
                ORDER BY created_at ASC
                LIMIT 50`
@@ -167,7 +135,7 @@ export async function processErpnextRetryQueue(
               `SELECT id, entity_type, entity_id, action, payload, attempts, next_retry_at
                FROM erpnext_sync_queue
                WHERE status = 'pending'
-                 AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                 AND (next_retry_at IS NULL OR datetime(next_retry_at) <= datetime('now'))
                ORDER BY created_at ASC
                LIMIT 50`
             )
@@ -184,7 +152,7 @@ export async function processErpnextRetryQueue(
              FROM erpnext_sync_queue q
              LEFT JOIN orders o ON q.entity_type = 'order' AND o.id = q.entity_id
              WHERE q.status = 'pending'
-               AND (q.next_retry_at IS NULL OR q.next_retry_at <= datetime('now'))
+               AND (q.next_retry_at IS NULL OR datetime(q.next_retry_at) <= datetime('now'))
              ORDER BY q.created_at ASC
              LIMIT 50`
           )
@@ -197,7 +165,7 @@ export async function processErpnextRetryQueue(
               `SELECT id, entity_type, entity_id, action, payload, attempts, next_retry_at, tenant_id
                FROM erpnext_sync_queue
                WHERE status = 'pending'
-                 AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                 AND (next_retry_at IS NULL OR datetime(next_retry_at) <= datetime('now'))
                ORDER BY created_at ASC
                LIMIT 50`
             )
@@ -209,7 +177,7 @@ export async function processErpnextRetryQueue(
               `SELECT id, entity_type, entity_id, action, payload, attempts, next_retry_at
                FROM erpnext_sync_queue
                WHERE status = 'pending'
-                 AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                 AND (next_retry_at IS NULL OR datetime(next_retry_at) <= datetime('now'))
                ORDER BY created_at ASC
                LIMIT 50`
             )
@@ -236,9 +204,10 @@ export async function processErpnextRetryQueue(
     const rowTenant = resolveQueueRowTenant(row, activeTenant);
 
     try {
-      const rowCreds = activeTenant === '*'
+      const rowCredsResult = activeTenant === '*'
         ? await resolveTenantErpnextCredentials(env, rowTenant)
         : baseCreds;
+      const rowCreds = rowCredsResult && !rowCredsResult.decryptFailed ? rowCredsResult : null;
       if (!rowCreds) {
         throw new Error(`ERPNext credentials not configured for tenant ${rowTenant}`);
       }
@@ -268,6 +237,8 @@ export async function processErpnextRetryQueue(
         if (syncRes && typeof syncRes === 'object' && 'ok' in syncRes && (syncRes as { ok?: boolean }).ok === false) {
           throw new Error('ERPNext order sync failed');
         }
+      } else {
+        throw new Error(`Unsupported ERPNext sync entity_type: ${String(row.entity_type || 'unknown')}`);
       }
 
       try {
@@ -308,8 +279,10 @@ export async function processErpnextRetryQueue(
       succeeded++;
     } catch (err) {
       const errMsg = (err as Error)?.message ?? String(err);
-      const isPermanentOrderReject = errMsg.includes('Cannot sync cancelled, failed, or refunded order');
-      const attemptsLeft = isPermanentOrderReject ? 0 : MAX_RETRIES - attempts;
+      const isPermanentReject =
+        errMsg.includes('Cannot sync cancelled, failed, or refunded order') ||
+        errMsg.includes('Unsupported ERPNext sync entity_type');
+      const attemptsLeft = isPermanentReject ? 0 : MAX_RETRIES - attempts;
       const nextRetry = attemptsLeft > 0
         ? new Date(Date.now() + Math.min(5 * 60, 2 ** attempts * 30) * 1000).toISOString()
         : null;
@@ -388,22 +361,129 @@ export async function processErpnextRetryQueue(
 }
 
 export async function processErpnextProductSync(
-  env: Record<string, unknown>
+  env: Record<string, unknown>,
+  tenantId?: string,
 ): Promise<{ synced: number; errors: number }> {
-  const client = createErpnextProductClient(env);
+  const db = env.AURA_DB as import('@cloudflare/workers-types').D1Database | undefined;
+  const kv = (env.AUTH_KV ?? env.AURA_KV) as {
+    get?: (key: string) => Promise<string | null>;
+    put?: (key: string, value: string, opts?: { expirationTtl?: number }) => Promise<void>;
+  } | undefined;
 
-  if (!client) {
-    log.info('ERPNext not configured, skipping product sync');
-    return { synced: 0, errors: 0 };
+  let activeTenant = tenantId && tenantId.trim() ? tenantId.trim() : '';
+  if (!activeTenant) {
+    try {
+      activeTenant = resolvePilotStore(env as unknown as Parameters<typeof resolvePilotStore>[0]);
+    } catch {
+      activeTenant = 'default';
+    }
+  }
+  if (activeTenant.toLowerCase() === 'hq') {
+    activeTenant = '*';
   }
 
-  try {
-    const result: { synced: number; errors: number } = { synced: 0, errors: 0 };
-    return result;
-  } catch (err) {
-    log.error('erpnext_product_sync_error', {
-      error: (err as Error)?.message
-    });
-    return { synced: 0, errors: 1 };
+  const candidateTenants = new Set<string>();
+  if (activeTenant !== '*') {
+    candidateTenants.add(activeTenant);
+  } else {
+    candidateTenants.add('default');
+    if (db && typeof db.prepare === 'function') {
+      try {
+        const tenantRes = await db
+          .prepare("SELECT DISTINCT id AS tenant_id FROM tenants WHERE COALESCE(status, 'active') = 'active' LIMIT 25")
+          .all<{ tenant_id?: string }>();
+        for (const row of tenantRes?.results || []) {
+          const t = typeof row.tenant_id === 'string' ? row.tenant_id.trim() : '';
+          if (t && t !== '*' && t.toLowerCase() !== 'hq') candidateTenants.add(t);
+        }
+      } catch {
+        // tenants table optional in minimal schemas
+      }
+      try {
+        const prodTenantRes = await db
+          .prepare("SELECT DISTINCT COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') AS tenant_id FROM products LIMIT 25")
+          .all<{ tenant_id?: string }>();
+        for (const row of prodTenantRes?.results || []) {
+          const t = typeof row.tenant_id === 'string' ? row.tenant_id.trim() : '';
+          if (t && t !== '*' && t.toLowerCase() !== 'hq') candidateTenants.add(t);
+        }
+      } catch {
+        // products table optional in minimal schemas
+      }
+    }
   }
+
+  let totalSynced = 0;
+  let totalErrors = 0;
+  const defaultSince = new Date(Date.now() - 24 * 3600_000).toISOString();
+
+  for (const targetTenant of candidateTenants) {
+    const credsResult = await resolveTenantErpnextCredentials(env, targetTenant);
+    let productClient: ErpnextProductClient | null = null;
+    if (credsResult && !credsResult.decryptFailed) {
+      productClient = new ErpnextProductClient(
+        new ErpnextClient({ url: credsResult.url, apiKey: credsResult.key, apiSecret: credsResult.secret }),
+        {
+          AURA_DB: db as unknown as import('../../clients/erpnext-product-client').ProductEnv['AURA_DB'],
+          AURA_KV: kv as unknown as import('../../clients/erpnext-product-client').KVNamespace,
+          ERPNEXT_URL: credsResult.url,
+          ERPNEXT_API_KEY: credsResult.key,
+          ERPNEXT_API_SECRET: credsResult.secret,
+        }
+      );
+    } else if (!credsResult?.decryptFailed && targetTenant === 'default') {
+      productClient = createErpnextProductClient(env);
+    }
+
+    if (!productClient || !db) {
+      continue;
+    }
+
+    try {
+      const cursorKey =
+        targetTenant === 'default'
+          ? 'erpnext:product_sync:last_ts'
+          : `erpnext:product_sync:last_ts:${targetTenant}`;
+      let since = (kv && typeof kv.get === 'function' ? await kv.get(cursorKey).catch(() => null) : null) || '';
+      if (!since) {
+        try {
+          const lastRow = await db
+            .prepare(
+              "SELECT MAX(last_synced_at) AS last_ts FROM erpnext_product_sync WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?"
+            )
+            .bind(targetTenant)
+            .first<{ last_ts?: string | null }>();
+          if (lastRow?.last_ts) {
+            since = String(lastRow.last_ts);
+          }
+        } catch {
+          // erpnext_product_sync optional
+        }
+      }
+      const changed = await productClient.searchChangedProducts(since || defaultSince);
+      if (changed.length > 0) {
+        const syncRes = await productClient.syncProductsToLocal(
+          {
+            AURA_DB: db as unknown as import('../../clients/erpnext-product-client').ProductEnv['AURA_DB'],
+            AURA_KV: kv as unknown as import('../../clients/erpnext-product-client').KVNamespace,
+          },
+          changed,
+          targetTenant,
+        );
+        totalSynced += syncRes.updated;
+        totalErrors += syncRes.errors.length;
+      }
+      if (kv && typeof kv.put === 'function') {
+        await kv.put(cursorKey, new Date().toISOString()).catch(() => {});
+      }
+    } catch (err) {
+      totalErrors += 1;
+      log.error('erpnext_product_sync_error', {
+        tenantId: targetTenant,
+        error: (err as Error)?.message,
+      });
+    }
+  }
+
+  return { synced: totalSynced, errors: totalErrors };
 }

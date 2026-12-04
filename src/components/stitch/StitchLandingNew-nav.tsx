@@ -25,6 +25,7 @@ export function LandingNav() {
     { href: '/menu', label: t('nav.menu', 'Thực đơn') },
     { href: '/table-reservation', label: t('landing.reservation', 'Đặt bàn') },
     { href: '/promotions', label: t('landing.promotions', 'Ưu đãi') },
+    { href: '/loyalty', label: t('nav.loyalty', 'Tích điểm & Ví') },
     { href: '/about', label: t('landing.about', 'Giới thiệu') },
     { href: '/gallery', label: t('landing.gallery', 'Không gian') },
     { href: '/reviews', label: t('landing.reviews', 'Đánh giá') },
@@ -67,7 +68,7 @@ export function LandingNav() {
         className="fixed top-0 w-full z-50 flex justify-between items-center px-4 sm:px-8 lg:px-16 py-4 backdrop-blur-[12px] border-b border-[var(--aura-chrome-dim)]/30 bg-[#0A1A2E]/80"
       >
         {/* Logo */}
-        <a href="/" className="flex items-center gap-3 group" onClick={closeDrawer}>
+        <a href="/" className="flex min-h-[44px] items-center gap-3 group" onClick={closeDrawer}>
           <img
             src="/images/aura-emblem.png"
             alt="AURA CAFE Logo"
@@ -96,12 +97,12 @@ export function LandingNav() {
         </a>
 
         {/* Desktop links */}
-        <div className="hidden md:flex items-center gap-8">
+        <div className="hidden md:flex items-center gap-3 lg:gap-6">
           {navLinks.map((link) => (
             <a
               key={link.href}
               href={link.href}
-              className={`pb-1 text-base transition-all font-display ${
+              className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center px-1.5 text-base transition-all font-display ${
                 isActive(link.href)
                   ? 'border-b-2 border-[var(--aura-chrome-bright)] text-[var(--aura-chrome-bright)] font-semibold'
                   : 'text-[var(--aura-chrome-soft)] hover:text-[var(--aura-chrome-bright)] font-medium'
@@ -114,6 +115,15 @@ export function LandingNav() {
 
         {/* Desktop CTA + Mobile hamburger row */}
         <div className="flex items-center gap-2.5">
+          {/* Member account entry point */}
+          <a
+            href="/account"
+            aria-label={t('nav.memberAccount', 'Tài khoản hội viên')}
+            className="hidden md:inline-flex items-center gap-1.5 px-3.5 py-1.5 min-h-[44px] min-w-[44px] rounded-full border border-[var(--aura-chrome-bright)]/40 text-[var(--aura-chrome-bright)] text-xs font-semibold hover:bg-white/10 transition-all"
+          >
+            <span>{t('nav.memberShort', 'Hội viên')}</span>
+          </a>
+
           {/* Staff entry point — subtle, not customer-facing */}
           <a
             href="/portal"
@@ -222,7 +232,14 @@ export function LandingNav() {
           />
 
           {/* Mobile CTA */}
-          <div className="px-5 py-4">
+          <div className="px-5 py-4 flex flex-col gap-2.5">
+            <a
+              href="/loyalty"
+              onClick={closeDrawer}
+              className="flex items-center justify-center w-full py-3 min-h-[44px] rounded-xl border border-[var(--aura-chrome-bright)]/40 text-[var(--aura-chrome-bright)] text-xs font-semibold tracking-wider uppercase font-body transition-all active:scale-[0.98]"
+            >
+              {t('nav.loyaltyLookup', 'Tra cứu Điểm & Ví hoàn tiền')}
+            </a>
             <a
               href="/menu"
               onClick={closeDrawer}
