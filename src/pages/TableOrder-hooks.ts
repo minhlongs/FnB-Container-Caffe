@@ -3,9 +3,11 @@ import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import type { CartItem } from '@/components/stitch';
 import {
+  useOrderStore,
   useOrderStoreWithOfflineFlush,
 } from '@/hooks/stores/use-order-store';
-import { API_BASE } from '@/lib/api-client';
+import { usePaymentStore } from '@/hooks/stores/use-payment-store';
+import { isAllowedPaymentUrl } from '@/lib/safe-redirect';
 import { normalizePhone } from './TableOrder-utils';
 
 interface UseHandleViewCartArgs {
@@ -13,6 +15,7 @@ interface UseHandleViewCartArgs {
   hasValidTable: boolean;
   guestName: string;
   guestPhone: string;
+  paymentMethod?: 'cod' | 'payos';
   isSubmitting: boolean;
   queuedOffline: boolean;
   submitError: string | null;
@@ -26,6 +29,7 @@ export function useHandleViewCart({
   hasValidTable,
   guestName,
   guestPhone,
+  paymentMethod = 'cod',
   isSubmitting,
   queuedOffline,
   setIsSubmitting,
@@ -36,6 +40,7 @@ export function useHandleViewCart({
   const { t } = useTranslation('order');
   const createOrder = useOrderStoreWithOfflineFlush((s) => s.createOrder);
   const flushQueuedOrders = useOrderStoreWithOfflineFlush((s) => s.flushQueuedOrders);
+  const retryCreatePaymentLink = usePaymentStore((s) => s.retryCreatePaymentLink);
 
   return useCallback(
     async (cart: CartItem[]): Promise<void> => {
@@ -56,66 +61,6 @@ export function useHandleViewCart({
 
       setIsSubmitting(true);
       try {
-        if (hasValidTable && tableId) {
-          try {
-            const storedToken = typeof localStorage !== 'undefined'
-              ? (localStorage.getItem('aura_auth_token') || localStorage.getItem('auth_token') || localStorage.getItem('token'))
-              : null;
-            const checkinRes = await fetch(
-              `${API_BASE}/api/orders/guest-checkin`,
-              {
-                method: 'POST',
-                credentials: 'include',
-                headers: {
-                  'Content-Type': 'application/json',
-                  ...(storedToken ? { Authorization: `Bearer ${storedToken}` } : {}),
-                },
-                body: JSON.stringify({
-                  customer_name: guestName.trim(),
-                  customer_phone: normalizePhone(guestPhone).trim(),
-                  table_id: tableId,
-                }),
-              },
-            );
-            if (checkinRes.status === 404) {
-              setSubmitError(
-                t('invalidQR', { defaultValue: 'Mã QR này không hợp lệ.' }),
-              );
-              setIsSubmitting(false);
-              return;
-            }
-            if (!checkinRes.ok && checkinRes.status !== 409) {
-              let bodyMsg: string | undefined;
-              try {
-                const parsed = (await checkinRes.json()) as Record<
-                  string,
-                  unknown
-                >;
-                if (typeof parsed.message === 'string') bodyMsg = parsed.message;
-              } catch {
-                // ignore malformed body
-              }
-              throw new Error(
-                bodyMsg ??
-                  t('checkinFailed', {
-                    defaultValue: `Lỗi xác nhận bàn (${checkinRes.status})`,
-                  }),
-              );
-            }
-          } catch (err) {
-            if (err instanceof TypeError) {
-              setSubmitError(
-                t('checkinNetworkError', {
-                  defaultValue: 'Không thể kết nối đến máy chủ.',
-                }),
-              );
-              setIsSubmitting(false);
-              return;
-            }
-            throw err;
-          }
-        }
-
         const total = cart.reduce(
           (sum, item) => sum + item.price * item.quantity,
           0,
@@ -132,14 +77,14 @@ export function useHandleViewCart({
           customer_phone: normalizePhone(guestPhone).trim(),
           customer_address: '',
           order_type: (hasValidTable && tableId ? 'dine_in' : 'takeaway') as 'dine_in' | 'takeaway',
-          payment_method: 'cod' as const,
+          payment_method: paymentMethod,
           table_id: hasValidTable && tableId ? tableId : undefined,
         };
 
         const order = await createOrder(payload);
-        const resolvedOrder = (order as unknown as { order?: { id?: string }; data?: { id?: string } })?.order
-          ?? (order as unknown as { data?: { id?: string } })?.data
-          ?? order;
+        const resolvedOrder = (order as unknown as { order?: { id?: string; total?: number }; data?: { id?: string; total?: number } })?.order
+          ?? (order as unknown as { data?: { id?: string; total?: number } })?.data
+          ?? (order as unknown as { id?: string; total?: number } | null);
 
         if (resolvedOrder?.id) {
           try {
@@ -147,15 +92,44 @@ export function useHandleViewCart({
           } catch {
             /* non-fatal */
           }
+          const serverTotal = typeof resolvedOrder.total === 'number' ? resolvedOrder.total : total;
+          if (paymentMethod === 'payos' && serverTotal > 0) {
+            const checkoutUrl = await retryCreatePaymentLink(resolvedOrder.id, serverTotal);
+            if (!checkoutUrl) {
+              throw new Error(
+                usePaymentStore.getState().error ||
+                  t('paymentLinkFailed', {
+                    defaultValue: 'Không thể tạo liên kết thanh toán PayOS. Vui lòng thử lại.',
+                  }),
+              );
+            }
+            if (!isAllowedPaymentUrl(checkoutUrl)) {
+              throw new Error(
+                t('invalidPaymentUrl', {
+                  defaultValue: 'Liên kết thanh toán không hợp lệ.',
+                }),
+              );
+            }
+            window.location.href = checkoutUrl;
+            return;
+          }
           navigate(
             `/order-success?order_id=${encodeURIComponent(resolvedOrder.id)}`,
           );
-        } else {
-          throw new Error(
-            t('noOrderId', {
+        } else if (useOrderStore.getState().queuedOffline) {
+          setSubmitError(
+            t('offlineQueued', {
               defaultValue:
-                'Không nhận được mã đơn hàng. Vui lòng thử lại.',
+                'Bạn đang offline. Đơn hàng sẽ được lưu và gửi khi có mạng.',
             }),
+          );
+        } else {
+          const storeError = useOrderStore.getState().error;
+          throw new Error(
+            storeError ||
+              t('noOrderId', {
+                defaultValue: 'Không nhận được mã đơn hàng.',
+              }),
           );
         }
       } catch (err) {
@@ -175,9 +149,11 @@ export function useHandleViewCart({
       hasValidTable,
       guestName,
       guestPhone,
+      paymentMethod,
       isSubmitting,
       queuedOffline,
       createOrder,
+      retryCreatePaymentLink,
       flushQueuedOrders,
       navigate,
       t,

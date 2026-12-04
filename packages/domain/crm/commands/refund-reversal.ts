@@ -18,6 +18,88 @@ export interface ReversalInput {
   refundAmountVnd: number;
   tenantId?: string;
   reason?: string;
+  /** True when customerId was resolved directly from the original accrual ledger for this order/tenant. */
+  verifiedLedgerRecipient?: boolean;
+}
+
+/**
+ * Resolve the customer who originally accrued loyalty points or cashback for an order
+ * within a tenant. Reads the accrual ledger directly without mutating orders.customer_id.
+ */
+export async function resolveAccrualRecipient(
+  db: D1Database,
+  orderId: string,
+  tenantId?: string | null,
+  strict = false,
+): Promise<{ customerId: string | null; fromLedger: boolean; ambiguous: boolean; candidates?: string[] }> {
+  const rawTenant = tenantId ? tenantId.trim() : '';
+  const effectiveTenant =
+    rawTenant && rawTenant !== '*' && rawTenant.toLowerCase() !== 'hq' ? rawTenant : 'default';
+
+  const candidates = new Set<string>();
+  const collectIds = async (sqlScoped: string, sqlFallback: string) => {
+    try {
+      const res = await db
+        .prepare(sqlScoped)
+        .bind(orderId, effectiveTenant, effectiveTenant)
+        .all<{ customer_id?: string | null }>();
+      for (const r of res?.results ?? []) {
+        const id = typeof r?.customer_id === 'string' ? r.customer_id.trim() : '';
+        if (id && id !== 'guest') candidates.add(id);
+      }
+    } catch (error) {
+      if (strict) throw error;
+      if (effectiveTenant === 'default') {
+        const res = await db
+          .prepare(sqlFallback)
+          .bind(orderId)
+          .all<{ customer_id?: string | null }>()
+          .catch(() => ({ results: [] as Array<{ customer_id?: string | null }> }));
+        for (const r of res?.results ?? []) {
+          const id = typeof r?.customer_id === 'string' ? r.customer_id.trim() : '';
+          if (id && id !== 'guest') candidates.add(id);
+        }
+      }
+    }
+  };
+
+  await collectIds(
+    `SELECT DISTINCT l.customer_id
+     FROM loyalty_point_logs l
+     LEFT JOIN customers c ON c.id = l.customer_id
+     WHERE l.order_id = ? AND l.points_change > 0
+       AND (
+         (c.id IS NOT NULL AND COALESCE(NULLIF(TRIM(c.tenant_id), ''), 'default') = ?)
+         OR (c.id IS NULL AND COALESCE(NULLIF(TRIM(l.tenant_id), ''), 'default') = ?)
+       )
+     LIMIT 2`,
+    `SELECT DISTINCT customer_id FROM loyalty_point_logs
+     WHERE order_id = ? AND points_change > 0
+     LIMIT 2`,
+  );
+
+  await collectIds(
+    `SELECT DISTINCT t.customer_id
+     FROM cashback_transactions t
+     LEFT JOIN customers c ON c.id = t.customer_id
+     WHERE t.order_id = ? AND t.type IN ('earn', 'credit') AND t.amount > 0
+       AND (
+         (c.id IS NOT NULL AND COALESCE(NULLIF(TRIM(c.tenant_id), ''), 'default') = ?)
+         OR (c.id IS NULL AND COALESCE(NULLIF(TRIM(t.tenant_id), ''), 'default') = ?)
+       )
+     LIMIT 2`,
+    `SELECT DISTINCT customer_id FROM cashback_transactions
+     WHERE order_id = ? AND type IN ('earn', 'credit') AND amount > 0
+     LIMIT 2`,
+  );
+
+  if (candidates.size === 1) {
+    return { customerId: [...candidates][0], fromLedger: true, ambiguous: false };
+  }
+  if (candidates.size > 1) {
+    return { customerId: null, fromLedger: false, ambiguous: true, candidates: [...candidates] };
+  }
+  return { customerId: null, fromLedger: false, ambiguous: false };
 }
 
 export interface ReversalSuccess {
@@ -93,6 +175,7 @@ export async function reverseAccrual(
 
   if (order) {
     if (
+      !input.verifiedLedgerRecipient &&
       typeof order.customer_id === 'string' &&
       order.customer_id.trim() !== '' &&
       order.customer_id !== 'guest' &&
@@ -215,50 +298,87 @@ export async function reverseAccrual(
 
   let initialOrderPoints: number | null = null;
   let initialOrderCashback: number | null = null;
-  if (alreadyReversedPoints > 0 || alreadyReversedCashback > 0) {
+  let accrualGrossPoints: number | null = null;
+  let accrualGrossCashback: number | null = null;
+  let accrualNettedPoints = 0;
+  let accrualNettedCashback = 0;
+  if (
+    alreadyReversedPoints > 0 ||
+    alreadyReversedCashback > 0 ||
+    (order.points_earned ?? 0) > 0 ||
+    Number(order.cashback_earned ?? 0) > 0
+  ) {
     try {
-      const firstAudit = effectiveTenant
-        ? await db
-            .prepare(
-              `SELECT metadata FROM loyalty_audit_log
-               WHERE order_id = ? AND action = 'points_refund'
-                 AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
-               ORDER BY id ASC LIMIT 1`,
-            )
-            .bind(orderId, effectiveTenant)
-            .first<{ metadata?: string | null }>()
-            .catch(() =>
-              effectiveTenant === 'default'
-                ? db
-                    .prepare(
-                      `SELECT metadata FROM loyalty_audit_log
-                       WHERE order_id = ? AND action = 'points_refund'
-                       ORDER BY id ASC LIMIT 1`,
-                    )
-                    .bind(orderId)
-                    .first<{ metadata?: string | null }>()
-                    .catch(() => null)
-                : null,
-            )
-        : await db
-            .prepare(
-              `SELECT metadata FROM loyalty_audit_log
-               WHERE order_id = ? AND action = 'points_refund'
-               ORDER BY id ASC LIMIT 1`,
-            )
-            .bind(orderId)
-            .first<{ metadata?: string | null }>()
-            .catch(() => null);
-      if (firstAudit?.metadata) {
-        const parsed = JSON.parse(firstAudit.metadata) as {
+      const queryAuditRows = async (sql: string, ...binds: unknown[]) => {
+        const stmt = db.prepare(sql).bind(...binds);
+        if (typeof stmt.all === 'function') {
+          const res = await stmt.all<{ action?: string | null; metadata?: string | null }>();
+          return res?.results ?? [];
+        }
+        const first = await stmt.first<{ action?: string | null; metadata?: string | null }>();
+        return first ? [first] : [];
+      };
+      const auditRows = effectiveTenant
+        ? await queryAuditRows(
+            `SELECT action, metadata FROM loyalty_audit_log
+             WHERE order_id = ? AND action IN ('points_refund', 'cashback_earn')
+               AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
+             ORDER BY created_at ASC, id ASC`,
+            orderId,
+            effectiveTenant,
+          ).catch(() =>
+            effectiveTenant === 'default'
+              ? queryAuditRows(
+                  `SELECT action, metadata FROM loyalty_audit_log
+                   WHERE order_id = ? AND action IN ('points_refund', 'cashback_earn')
+                   ORDER BY created_at ASC, id ASC`,
+                  orderId,
+                ).catch(() => [])
+              : [],
+          )
+        : await queryAuditRows(
+            `SELECT action, metadata FROM loyalty_audit_log
+             WHERE order_id = ? AND action IN ('points_refund', 'cashback_earn')
+             ORDER BY created_at ASC, id ASC`,
+            orderId,
+          ).catch(() => []);
+      for (const auditRow of auditRows) {
+        if (!auditRow?.metadata) continue;
+        let parsed: {
           points_earned_on_order?: number;
           cashback_earned_on_order?: number;
+          gross_points?: number;
+          gross_cashback?: number;
+          reversed_points_at_accrual?: number;
+          reversed_cashback_at_accrual?: number;
         };
-        if (typeof parsed.points_earned_on_order === 'number') {
-          initialOrderPoints = parsed.points_earned_on_order;
+        try {
+          parsed = JSON.parse(auditRow.metadata);
+        } catch {
+          continue;
         }
-        if (typeof parsed.cashback_earned_on_order === 'number') {
-          initialOrderCashback = parsed.cashback_earned_on_order;
+        if (auditRow.action === 'cashback_earn') {
+          if (typeof parsed.gross_points === 'number' && parsed.gross_points > 0) {
+            accrualGrossPoints = parsed.gross_points;
+          }
+          if (typeof parsed.gross_cashback === 'number' && parsed.gross_cashback > 0) {
+            accrualGrossCashback = parsed.gross_cashback;
+          }
+          if (typeof parsed.reversed_points_at_accrual === 'number' && parsed.reversed_points_at_accrual > 0) {
+            accrualNettedPoints = parsed.reversed_points_at_accrual;
+          }
+          if (typeof parsed.reversed_cashback_at_accrual === 'number' && parsed.reversed_cashback_at_accrual > 0) {
+            accrualNettedCashback = parsed.reversed_cashback_at_accrual;
+          }
+        } else {
+          // Ignore zero-earned pre-accrual refund rows so they do not mask
+          // gross earned points/cashback recorded after accrual commits.
+          if (initialOrderPoints === null && typeof parsed.points_earned_on_order === 'number' && parsed.points_earned_on_order > 0) {
+            initialOrderPoints = parsed.points_earned_on_order;
+          }
+          if (initialOrderCashback === null && typeof parsed.cashback_earned_on_order === 'number' && parsed.cashback_earned_on_order > 0) {
+            initialOrderCashback = parsed.cashback_earned_on_order;
+          }
         }
       }
     } catch {
@@ -266,22 +386,28 @@ export async function reverseAccrual(
     }
   }
 
+  const totalReversedPoints = alreadyReversedPoints + accrualNettedPoints;
+  const totalReversedCashback = alreadyReversedCashback + accrualNettedCashback;
   const pointsEarned =
     initialOrderPoints !== null
       ? initialOrderPoints
-      : (order.points_earned ?? 0) + alreadyReversedPoints;
+      : accrualGrossPoints !== null
+        ? accrualGrossPoints
+        : (order.points_earned ?? 0) + totalReversedPoints;
   const cashbackEarnedOnOrder =
     initialOrderCashback !== null
       ? initialOrderCashback
-      : Number(order.cashback_earned ?? 0) + alreadyReversedCashback;
+      : accrualGrossCashback !== null
+        ? accrualGrossCashback
+        : Number(order.cashback_earned ?? 0) + totalReversedCashback;
   if (pointsEarned <= 0 && cashbackEarnedOnOrder <= 0) {
     return { ok: false, reason: 'no_points_to_reverse' };
   }
 
-  const remainingPoints = Math.max(0, pointsEarned - alreadyReversedPoints);
-  const remainingCashback = Math.max(0, cashbackEarnedOnOrder - alreadyReversedCashback);
+  const remainingPoints = Math.max(0, pointsEarned - totalReversedPoints);
+  const remainingCashback = Math.max(0, cashbackEarnedOnOrder - totalReversedCashback);
   if (
-    (alreadyReversedPoints > 0 || alreadyReversedCashback > 0) &&
+    (totalReversedPoints > 0 || totalReversedCashback > 0) &&
     remainingPoints <= 0 &&
     remainingCashback <= 0
   ) {
@@ -355,7 +481,77 @@ export async function reverseAccrual(
   const newPoints = Math.max(0, (customer.loyalty_points ?? 0) - pointsToDeduct);
   const newLifetimePoints = Math.max(0, (customer.lifetime_points ?? 0) - pointsToDeduct);
 
-  const refundLogId = genId('ptl_');
+  // Deterministic id: the primary key makes concurrent reversals of the same order collide so only one batch commits.
+  // Later partial refunds get a sequence suffix derived from the reversals already recorded.
+  const refundLogId = priorPointLogs.length === 0 ? `ptl_rev_${orderId}` : `ptl_rev_${orderId}_${priorPointLogs.length}`;
+
+  // Earn -> Redeem -> Refund: when the balance no longer covers the clawback, the spent points
+  // already became vouchers. Revoke the newest unused vouchers until the deficit is covered.
+  const pointDeficit = Math.max(0, pointsToDeduct - Math.max(0, Number(customer.loyalty_points ?? 0)));
+  const revokeVoucherIds: string[] = [];
+  const revokeVoucherCodes: string[] = [];
+  let redemptionsHaveTenantCol = false;
+  if (pointDeficit > 0) {
+    try {
+      let voucherRows: Array<{ id: string; points_spent: number; code?: string | null; voucher_code?: string | null }> = [];
+      try {
+        const scopedVouchers = await db
+          .prepare(
+            `SELECT id, points_spent, code, voucher_code FROM loyalty_redemptions
+             WHERE customer_id = ?
+               AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
+               AND LOWER(COALESCE(status, 'active')) = 'active'
+               AND used_at IS NULL
+             ORDER BY COALESCE(redeemed_at, created_at) DESC`,
+          )
+          .bind(customer.id, writeTenant)
+          .all<{ id: string; points_spent: number; code?: string | null; voucher_code?: string | null }>();
+        voucherRows = scopedVouchers?.results ?? [];
+        redemptionsHaveTenantCol = true;
+      } catch {
+        if (!effectiveTenant || writeTenant === 'default') {
+          const fallbackVouchers = await db
+            .prepare(
+              `SELECT id, points_spent FROM loyalty_redemptions
+               WHERE customer_id = ? AND LOWER(COALESCE(status, 'active')) = 'active' AND used_at IS NULL
+               ORDER BY COALESCE(redeemed_at, created_at) DESC`,
+            )
+            .bind(customer.id)
+            .all<{ id: string; points_spent: number }>();
+          voucherRows = fallbackVouchers?.results ?? [];
+        }
+      }
+      let covered = 0;
+      for (const voucher of voucherRows) {
+        if (covered >= pointDeficit) break;
+        revokeVoucherIds.push(voucher.id);
+        const vCode = String(voucher.code ?? voucher.voucher_code ?? '').trim();
+        if (vCode) revokeVoucherCodes.push(vCode);
+        covered += Math.max(0, Number(voucher.points_spent ?? 0));
+      }
+    } catch {
+      // Minimal schemas without a voucher ledger have nothing to revoke.
+    }
+  }
+  const revokeVoucherStmts = revokeVoucherIds.map((id) =>
+    redemptionsHaveTenantCol
+      ? db
+          .prepare(
+            `UPDATE loyalty_redemptions SET status = 'revoked'
+             WHERE id = ?
+               AND customer_id = ?
+               AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
+               AND LOWER(COALESCE(status, 'active')) = 'active'
+               AND used_at IS NULL`,
+          )
+          .bind(id, customer.id, writeTenant)
+      : db
+          .prepare(
+            `UPDATE loyalty_redemptions SET status = 'revoked'
+             WHERE id = ? AND customer_id = ? AND LOWER(COALESCE(status, 'active')) = 'active' AND used_at IS NULL`,
+          )
+          .bind(id, customer.id),
+  );
   const customerUpdateStmt = effectiveTenant
     ? db
         .prepare(
@@ -408,15 +604,21 @@ export async function reverseAccrual(
         refund_amount: refundAmountVnd,
         order_total: total,
         proportional: total > 0 && refundAmountVnd < total,
+        revoked_voucher_ids: revokeVoucherIds,
+        point_deficit: pointDeficit,
       }),
       now,
     );
+  const isUniqueViolation = (err: unknown) => /UNIQUE constraint|PRIMARY KEY|constraint failed/i.test(String((err as Error)?.message ?? ''));
   try {
-    await db.batch([customerUpdateStmt, pointLogStmt, auditLogStmt]);
+    await db.batch([customerUpdateStmt, pointLogStmt, auditLogStmt, ...revokeVoucherStmts]);
   } catch (e) {
+    // The whole batch rolled back: a primary-key collision means a concurrent reversal already committed.
+    if (isUniqueViolation(e)) return { ok: false, reason: 'already_reversed' };
     try {
-      await db.batch([customerUpdateStmt, pointLogStmt]);
-    } catch {
+      await db.batch([customerUpdateStmt, pointLogStmt, ...revokeVoucherStmts]);
+    } catch (retryErr) {
+      if (isUniqueViolation(retryErr)) return { ok: false, reason: 'already_reversed' };
       return { ok: false, reason: 'd1_error', error: `batch failed: ${(e as Error).message}` };
     }
   }
@@ -432,6 +634,34 @@ export async function reverseAccrual(
       .bind(writeTenant, customer.id, orderId, now)
       .run()
       .catch(() => {});
+    for (let i = 0; i < revokeVoucherIds.length; i++) {
+      const vId = revokeVoucherIds[i];
+      const vCode = revokeVoucherCodes[i] || '';
+      await db
+        .prepare(
+          `UPDATE user_rewards SET status = 'revoked'
+           WHERE customer_id = ?
+             AND (id = ? OR (? != '' AND code = ?))
+             AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
+             AND LOWER(COALESCE(status, 'active')) = 'active'`
+        )
+        .bind(customer.id, vId, vCode, vCode, writeTenant)
+        .run()
+        .catch(() =>
+          !effectiveTenant || writeTenant === 'default'
+            ? db
+                .prepare(
+                  `UPDATE user_rewards SET status = 'revoked'
+                   WHERE customer_id = ?
+                     AND (id = ? OR (? != '' AND code = ?))
+                     AND LOWER(COALESCE(status, 'active')) = 'active'`
+                )
+                .bind(customer.id, vId, vCode, vCode)
+                .run()
+                .catch(() => {})
+            : undefined
+        );
+    }
   } catch {
     // Ignore optional tenant_id updates on minimal schemas
   }

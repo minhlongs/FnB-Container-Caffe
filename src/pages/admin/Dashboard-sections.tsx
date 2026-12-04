@@ -37,7 +37,14 @@ export function StatsGrid({ stats, loading }: StatsGridProps) {
           value={stats?.[card.valueKey] ?? 0}
           type={card.type}
           icon={ICON_MAP[card.iconName]}
-          change={card.key === 'revenue' && stats ? { value: 12, isPositive: true } : undefined}
+          change={
+            card.key === 'revenue' && typeof stats?.revenueChangePercent === 'number'
+              ? {
+                  value: Math.abs(stats.revenueChangePercent),
+                  isPositive: stats.revenueChangePercent >= 0,
+                }
+              : undefined
+          }
         />
       ))}
     </div>
@@ -60,7 +67,7 @@ export function ZoneStatsSection({ zoneStats, loading, error, onRetry }: ZoneSta
 
   if (error) {
     return (
-      <div className="rounded-xl border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
+      <div className="rounded-xl border border-[var(--aura-error,#ffb4ab)]/30 bg-[var(--aura-error,#ffb4ab)]/10 p-4 text-sm text-[var(--aura-error,#ffb4ab)]">
         {error}
         <button onClick={onRetry} className="ml-3 underline hover:no-underline">{t('common:retry')}</button>
       </div>

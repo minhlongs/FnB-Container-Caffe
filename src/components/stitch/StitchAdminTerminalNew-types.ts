@@ -4,11 +4,13 @@ export interface NavItemData {
   label: string;
   labelEn: string;
   to: string;
+  access?: 'merchantAdmin' | 'hqAdmin';
   icon: React.ComponentType<{ size?: number; className?: string }>;
 }
 
 export interface NavSectionData {
   title?: string;
+  titleKey?: string;
   items: NavItemData[];
 }
 

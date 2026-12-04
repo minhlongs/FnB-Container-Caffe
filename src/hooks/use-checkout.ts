@@ -1,12 +1,16 @@
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api-client';
+import { captureGuestOrderTokenFromResponse, getGuestOrderToken } from '@/lib/guest-order-token';
 import type { OrderApiPayload } from '@/lib/validators';
 
 /* ═══════════════════════════════════════════════════════════════════
    useCheckout — TanStack Query mutation for POST /api/orders.
    ═══════════════════════════════════════════════════════════════════ */
 
-interface CreateOrderPayload extends OrderApiPayload {}
+interface CreateOrderPayload extends OrderApiPayload {
+  pay_now?: boolean;
+  cash_tendered?: number;
+}
 
 interface CreateOrderResponse {
   success: boolean;
@@ -19,6 +23,8 @@ interface CreateOrderResponse {
     totalAmount?: number;
     payment_method: string;
     payment_status: string;
+    cash_tendered?: number;
+    change_due?: number;
     customer_name: string;
     customer_phone: string;
     customer_address?: string;
@@ -38,12 +44,14 @@ interface CreateOrderResponse {
 }
 
 export function useCheckout() {
+  const queryClient = useQueryClient();
   return useMutation<CreateOrderResponse, Error, CreateOrderPayload>({
     mutationFn: async (payload) => {
       const res = await apiFetch<CreateOrderResponse>('/api/orders', {
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      captureGuestOrderTokenFromResponse(res);
       if (!res.order && res.data) {
         return {
           ...res,
@@ -63,6 +71,16 @@ export function useCheckout() {
         };
       }
       return res;
+    },
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['kds-orders'] }),
+        queryClient.invalidateQueries({ queryKey: ['orders'] }),
+        queryClient.invalidateQueries({ queryKey: ['admin-orders'] }),
+      ]);
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        window.dispatchEvent(new CustomEvent('aura:orders-changed'));
+      }
     },
   });
 }
@@ -87,7 +105,16 @@ interface PayOSResponse {
   payment_url?: string;
   checkout_url?: string;
   checkoutUrl?: string;
-  data?: { checkoutUrl?: string; checkout_url?: string; payment_url?: string };
+  qrCode?: string | null;
+  qr_code?: string | null;
+  qrCodeUrl?: string | null;
+  data?: {
+    checkoutUrl?: string;
+    checkout_url?: string;
+    payment_url?: string;
+    qrCode?: string | null;
+    qrCodeUrl?: string | null;
+  };
   payment?: { checkoutUrl?: string };
   order_id?: string;
 }
@@ -95,16 +122,23 @@ interface PayOSResponse {
 export function useProcessPayOS() {
   return useMutation<PayOSResponse, Error, PayOSRequest>({
     mutationFn: async (payload) => {
-      const normalizedPayload = payload.total !== undefined
-        ? payload
-        : { ...payload, total: payload.totalAmount ?? 0 };
+      const resolvedTotal = payload.total ?? payload.totalAmount ?? 0;
+      const normalizedPayload = {
+        ...payload,
+        total: resolvedTotal,
+        amount: resolvedTotal,
+      };
       const storedToken = typeof localStorage !== 'undefined'
         ? (localStorage.getItem('aura_auth_token') || localStorage.getItem('auth_token') || localStorage.getItem('token'))
         : null;
+      const orderToken = getGuestOrderToken(normalizedPayload.order_id);
+      const headers: Record<string, string> = {};
+      if (storedToken) headers.Authorization = `Bearer ${storedToken}`;
+      if (orderToken) headers['X-Order-Token'] = orderToken;
       const res = await apiFetch<PayOSResponse>('/api/payment/create-link', {
         method: 'POST',
         body: JSON.stringify(normalizedPayload),
-        ...(storedToken ? { headers: { Authorization: `Bearer ${storedToken}` } } : {}),
+        ...(Object.keys(headers).length > 0 ? { headers } : {}),
       });
       const checkoutUrl =
         res.checkout_url

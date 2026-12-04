@@ -8,11 +8,12 @@ import {
   findExistingLoyaltyIdempotencyTx,
   getLoyaltyAccountWithFallback,
   hasOpenApiLoyaltyTenantMismatch,
+  isUnverifiedCustomerPhoneSession,
   matchesLoyaltyTenant,
-  recordLoyaltyTransactionDualWrite,
   resolveRewardTenantId,
   writeLoyaltyAuditLog,
 } from './loyalty-db-helpers';
+import { redeemRewardAtomically } from './atomic-reward-redemption';
 
 const LOYALTY_REWARD_WRITE_ROLES = ['owner', 'manager', 'admin'];
 
@@ -25,13 +26,32 @@ const TIER_RANK: Record<string, number> = {
   vip: 4,
 };
 
+function resolveEffectivePointsCost(r: Record<string, unknown>): number {
+  const pc = r.points_cost !== undefined && r.points_cost !== null ? Number(r.points_cost) : null;
+  const legacyPc = r.point_cost !== undefined && r.point_cost !== null ? Number(r.point_cost) : null;
+  if (legacyPc !== null && Number.isFinite(legacyPc) && (pc === null || (pc === 100 && legacyPc !== 100))) {
+    return legacyPc;
+  }
+  return pc !== null && Number.isFinite(pc) ? pc : 100;
+}
+
+function resolveEffectiveRewardType(r: Record<string, unknown>): string {
+  const t = typeof r.type === 'string' && r.type.trim() ? r.type.trim() : null;
+  const rt = typeof r.reward_type === 'string' && r.reward_type.trim() ? r.reward_type.trim() : null;
+  const dt = typeof r.discount_type === 'string' && r.discount_type.trim() ? r.discount_type.trim() : null;
+  if (dt && (!t || (t === 'fixed' && dt !== 'fixed'))) {
+    return dt;
+  }
+  return t ?? rt ?? dt ?? 'voucher';
+}
+
 function mapRewardRow(r: any) {
   return {
     ...r,
     name: r.name ?? r.title,
-    type: r.type ?? r.reward_type ?? r.discount_type ?? 'voucher',
+    type: resolveEffectiveRewardType(r),
     value: r.value ?? r.reward_value ?? r.discount_value ?? 0,
-    pointsCost: r.points_cost ?? r.point_cost ?? 100,
+    pointsCost: resolveEffectivePointsCost(r),
     maxRedemptions: r.max_redemptions ?? (r.stock !== undefined && r.stock > 0 ? r.stock : null),
     currentRedemptions: r.current_redemptions ?? r.redeemed_count ?? 0,
     validFrom: r.valid_from ?? null,
@@ -74,7 +94,7 @@ async function findRewardByIdWithFallback(db: any, id: string): Promise<{ reward
         id: raw.id,
         name: raw.name ?? raw.title,
         description: raw.description ?? null,
-        points_cost: raw.points_cost ?? raw.point_cost ?? 100,
+        points_cost: resolveEffectivePointsCost(raw),
         type: raw.type ?? raw.reward_type ?? raw.discount_type ?? 'voucher',
         reward_type: raw.reward_type ?? raw.type ?? raw.discount_type ?? 'voucher',
         value: raw.value ?? (raw.reward_value !== undefined ? Number(raw.reward_value) || 0 : raw.discount_value ?? 0),
@@ -128,6 +148,7 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
 
     let total = 0;
     let rewardResults: any[] = [];
+    let allLoyaltyRewards: any[] = [];
     if (tenantId !== '*') {
       let rawRewards: any[] = [];
       try {
@@ -168,6 +189,7 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
           scoped.push(r);
         }
       }
+      allLoyaltyRewards = scoped;
       total = scoped.length;
       rewardResults = scoped.slice(offset, offset + limit);
     } else {
@@ -189,26 +211,32 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
         ).bind(...params, limit, offset).all().catch(() => ({ results: [] }))) as { results: any[] };
         rewardResults = rewards.results || [];
       }
+      allLoyaltyRewards = rewardResults;
     }
 
-    if (rewardResults.length === 0 && !query.type) {
+    if (((tenantId !== '*' ? allLoyaltyRewards.length === 0 : total === 0) || tenantId === 'default') && !query.type) {
       try {
         const activeFilter = query.isActive !== undefined ? 'WHERE is_active = ?' : '';
         const activeParams = query.isActive !== undefined ? [query.isActive ? 1 : 0] : [];
         const fallbackRewards = (await db.prepare(
           `SELECT * FROM rewards ${activeFilter}`
-        ).bind(...activeParams).all()) as { results: any[] };
-        const sortedFallback = (fallbackRewards.results || []).sort(
-          (a: any, b: any) => Number(a.points_cost ?? a.point_cost ?? 100) - Number(b.points_cost ?? b.point_cost ?? 100)
-        );
-        const scopedFallback: any[] = [];
-        for (const r of sortedFallback) {
-          if (await checkRewardTenant(db, r, tenantId)) {
-            scopedFallback.push(r);
+        ).bind(...activeParams).all<Record<string, unknown>>()) as { results?: Record<string, unknown>[] };
+        const baseRewards = tenantId !== '*' ? allLoyaltyRewards : rewardResults;
+        const existingIds = new Set(baseRewards.map((r: Record<string, unknown>) => String(r.id)));
+        const mergedFallback: Record<string, unknown>[] = [];
+        for (const r of fallbackRewards.results || []) {
+          if (!existingIds.has(String(r.id)) && (await checkRewardTenant(db, r, tenantId))) {
+            mergedFallback.push(r);
           }
         }
-        total = scopedFallback.length;
-        rewardResults = scopedFallback.slice(offset, offset + limit);
+        if (mergedFallback.length > 0) {
+          const combined = [...baseRewards, ...mergedFallback].sort(
+            (a: Record<string, unknown>, b: Record<string, unknown>) =>
+              resolveEffectivePointsCost(a) - resolveEffectivePointsCost(b)
+          );
+          total = combined.length;
+          rewardResults = combined.slice(offset, offset + limit);
+        }
       } catch {
         // Ignore when rewards table is absent
       }
@@ -265,33 +293,31 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
     const isActiveInt = body.isActive !== false ? 1 : 0;
 
     let insertedWithTenant = false;
-    if (tenantId !== 'default') {
-      try {
-        await db.prepare(
-          `INSERT INTO loyalty_rewards (id, name, description, points_cost, type, value, max_redemptions, current_redemptions, valid_from, valid_to, is_active, image_url, terms, tenant_id, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        ).bind(
-          id,
-          body.name,
-          body.description || null,
-          body.pointsCost,
-          body.type,
-          body.value,
-          body.maxRedemptions || null,
-          0,
-          body.validFrom || null,
-          body.validTo || null,
-          isActiveInt,
-          body.imageUrl || null,
-          body.terms || null,
-          tenantId,
-          now,
-          now
-        ).run();
-        insertedWithTenant = true;
-      } catch {
-        insertedWithTenant = false;
-      }
+    try {
+      await db.prepare(
+        `INSERT INTO loyalty_rewards (id, name, description, points_cost, type, value, max_redemptions, current_redemptions, valid_from, valid_to, is_active, image_url, terms, tenant_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        id,
+        body.name,
+        body.description || null,
+        body.pointsCost,
+        body.type,
+        body.value,
+        body.maxRedemptions || null,
+        0,
+        body.validFrom || null,
+        body.validTo || null,
+        isActiveInt,
+        body.imageUrl || null,
+        body.terms || null,
+        tenantId,
+        now,
+        now
+      ).run();
+      insertedWithTenant = true;
+    } catch {
+      insertedWithTenant = false;
     }
     if (!insertedWithTenant) {
       try {
@@ -315,53 +341,103 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
           now,
           now
         ).run();
-        await db.prepare('UPDATE loyalty_rewards SET tenant_id = ? WHERE id = ?').bind(tenantId, id).run().catch(() => {});
       } catch {
-        await db.prepare(
-          `INSERT INTO loyalty_rewards (id, name, description, points_cost, reward_type, reward_value, stock, redeemed_count, is_active, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-        ).bind(
-          id,
-          body.name,
-          body.description || null,
-          body.pointsCost,
-          body.type,
-          String(body.value ?? ''),
-          body.maxRedemptions ?? null,
-          isActiveInt,
-          now
-        ).run();
-        await db.prepare('UPDATE loyalty_rewards SET tenant_id = ? WHERE id = ?').bind(tenantId, id).run().catch(() => {});
+        try {
+          await db.prepare(
+            `INSERT INTO loyalty_rewards (id, name, description, points_cost, reward_type, reward_value, stock, redeemed_count, is_active, tenant_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+          ).bind(
+            id,
+            body.name,
+            body.description || null,
+            body.pointsCost,
+            body.type,
+            String(body.value ?? ''),
+            body.maxRedemptions ?? null,
+            isActiveInt,
+            tenantId,
+            now
+          ).run();
+        } catch (legacyRewardErr) {
+          if (!/no such column:\s*tenant_id|no column named\s*tenant_id/i.test(String(legacyRewardErr))) {
+            throw legacyRewardErr;
+          }
+          await db.prepare(
+            `INSERT INTO loyalty_rewards (id, name, description, points_cost, reward_type, reward_value, stock, redeemed_count, is_active, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+          ).bind(
+            id,
+            body.name,
+            body.description || null,
+            body.pointsCost,
+            body.type,
+            String(body.value ?? ''),
+            body.maxRedemptions ?? null,
+            isActiveInt,
+            now
+          ).run();
+        }
       }
     }
 
     try {
-      await db.prepare(
-        `INSERT OR IGNORE INTO rewards (
-          id, title, name, description, point_cost, points_cost,
-          discount_type, discount_value, type, value, reward_type, reward_value,
-          min_tier, stock, image_url, is_active, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bronze', ?, ?, ?, ?, ?)`
-      ).bind(
-        id,
-        body.name,
-        body.name,
-        body.description || null,
-        body.pointsCost,
-        body.pointsCost,
-        body.type,
-        Math.round(Number(body.value || 0)),
-        body.type,
-        Number(body.value || 0),
-        body.type,
-        Number(body.value || 0),
-        body.maxRedemptions ?? -1,
-        body.imageUrl || null,
-        isActiveInt,
-        now,
-        now
-      ).run();
-      try { await db.prepare('UPDATE rewards SET tenant_id = ? WHERE id = ?').bind(tenantId, id).run(); } catch { /* tenant_id column may not exist */ }
+      try {
+        await db.prepare(
+          `INSERT OR IGNORE INTO rewards (
+            id, title, name, description, point_cost, points_cost,
+            discount_type, discount_value, type, value, reward_type, reward_value,
+            min_tier, stock, image_url, is_active, tenant_id, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bronze', ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          id,
+          body.name,
+          body.name,
+          body.description || null,
+          body.pointsCost,
+          body.pointsCost,
+          body.type,
+          Math.round(Number(body.value || 0)),
+          body.type,
+          Number(body.value || 0),
+          body.type,
+          Number(body.value || 0),
+          body.maxRedemptions ?? -1,
+          body.imageUrl || null,
+          isActiveInt,
+          tenantId,
+          now,
+          now
+        ).run();
+      } catch (rewardsErr) {
+        if (!/no such column:\s*tenant_id|no column named\s*tenant_id/i.test(String(rewardsErr))) {
+          throw rewardsErr;
+        }
+        await db.prepare(
+          `INSERT OR IGNORE INTO rewards (
+            id, title, name, description, point_cost, points_cost,
+            discount_type, discount_value, type, value, reward_type, reward_value,
+            min_tier, stock, image_url, is_active, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'bronze', ?, ?, ?, ?, ?)`
+        ).bind(
+          id,
+          body.name,
+          body.name,
+          body.description || null,
+          body.pointsCost,
+          body.pointsCost,
+          body.type,
+          Math.round(Number(body.value || 0)),
+          body.type,
+          Number(body.value || 0),
+          body.type,
+          Number(body.value || 0),
+          body.maxRedemptions ?? -1,
+          body.imageUrl || null,
+          isActiveInt,
+          now,
+          now
+        ).run();
+      }
     } catch {
       // Ignore when rewards table is absent
     }
@@ -529,7 +605,18 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
       return c.json({ success: false, error: 'Reward is not active' }, 400);
     }
 
-    const customerLookupId = String(user.customerId || user.customer_id || user.id);
+    const isStaffRedeem = ['owner', 'admin', 'manager', 'supervisor', 'staff', 'cashier'].includes(String(user.role || '').toLowerCase());
+    const customerLookupId =
+      isStaffRedeem && body.customerId && String(body.customerId).trim()
+        ? String(body.customerId).trim()
+        : String(user.customerId || user.customer_id || user.id);
+    if (!isStaffRedeem && await isUnverifiedCustomerPhoneSession(db, user, customerLookupId, tenantId)) {
+      return c.json({
+        success: false,
+        code: 'PHONE_VERIFICATION_REQUIRED',
+        error: 'Vui lòng xác thực mã OTP để sử dụng ví hoàn tiền và ưu đãi.',
+      }, 403);
+    }
     let verifiedOrderTenant: string | null = null;
     if (body.orderId) {
       let orderRow: Record<string, unknown> | null = null;
@@ -581,15 +668,15 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
 
     const currentPoints = Number(account.current_points ?? account.loyalty_points ?? 0);
     const currentRedemptions = Number(reward.current_redemptions ?? reward.redeemed_count ?? 0);
-    const maxRedemptions = reward.max_redemptions ?? (reward.stock !== undefined && reward.stock > 0 ? reward.stock : null);
-    const pointsCost = Number(reward.points_cost ?? reward.point_cost ?? 100);
+    const maxRedemptions = reward.max_redemptions;
+    const pointsCost = resolveEffectivePointsCost(reward);
 
     // Always verify customer has sufficient points to redeem the reward
     if (currentPoints < pointsCost) {
       return c.json({ success: false, error: 'Insufficient points' }, 400);
     }
 
-    if (fromRewardsTable && reward.stock !== undefined && reward.stock !== null && Number(reward.stock) === 0) {
+    if (reward.stock !== undefined && reward.stock !== null && Number(reward.stock) === 0) {
       return c.json({ success: false, error: 'Reward max redemptions reached' }, 409);
     }
 
@@ -618,8 +705,6 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
       return c.json({ success: false, error: 'Order not found' }, 404);
     }
     const effectiveTenant = resolvedRedeemTenant && resolvedRedeemTenant !== '*' ? resolvedRedeemTenant.trim() || 'default' : null;
-    const allowUnscopedWrite = !effectiveTenant || effectiveTenant === 'default';
-
     // Check idempotency isolated by tenant and account ownership
     const existing = await findExistingLoyaltyIdempotencyTx(db, body.idempotencyKey, {
       tenantId: resolvedRedeemTenant,
@@ -630,295 +715,9 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
       return c.json({ success: false, error: 'Duplicate redemption request' }, 409);
     }
 
-    let quotaReserved = false;
-    if (fromRewardsTable) {
-      if (reward.stock !== undefined && reward.stock !== null && Number(reward.stock) > 0) {
-        let rStockRes: any = null;
-        if (effectiveTenant) {
-          rStockRes = await db.prepare(
-            `UPDATE rewards
-             SET stock = stock - 1
-             WHERE id = ? AND COALESCE(is_active, 1) = 1 AND stock >= 1
-               AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?`
-          ).bind(id, effectiveTenant).run().catch(() => null);
-        }
-        if (!rStockRes && allowUnscopedWrite) {
-          rStockRes = await db.prepare(
-            `UPDATE rewards
-             SET stock = stock - 1
-             WHERE id = ? AND COALESCE(is_active, 1) = 1 AND stock >= 1`
-          ).bind(id).run().catch(() => null);
-        }
-        if (!rStockRes || (rStockRes?.meta?.changes ?? 1) === 0) {
-          return c.json({ success: false, error: 'Reward max redemptions reached' }, 409);
-        }
-        quotaReserved = Boolean(rStockRes);
-      }
-    } else {
-      try {
-        let qRes: any = null;
-        if (effectiveTenant) {
-          try {
-            qRes = await db.prepare(
-              `UPDATE loyalty_rewards
-               SET current_redemptions = COALESCE(current_redemptions, 0) + 1
-               WHERE id = ? AND COALESCE(is_active, 1) = 1
-                 AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
-                 AND (max_redemptions IS NULL OR max_redemptions <= 0 OR COALESCE(current_redemptions, 0) < max_redemptions)`
-            ).bind(id, effectiveTenant).run();
-          } catch (err) {
-            if (!allowUnscopedWrite) {
-              throw err;
-            }
-            qRes = null;
-          }
-        }
-        if (!qRes && allowUnscopedWrite) {
-          qRes = await db.prepare(
-            `UPDATE loyalty_rewards
-             SET current_redemptions = COALESCE(current_redemptions, 0) + 1
-             WHERE id = ? AND COALESCE(is_active, 1) = 1
-               AND (max_redemptions IS NULL OR max_redemptions <= 0 OR COALESCE(current_redemptions, 0) < max_redemptions)`
-          ).bind(id).run();
-        }
-        if ((qRes?.meta?.changes ?? 1) === 0) {
-          return c.json({ success: false, error: 'Reward max redemptions reached' }, 409);
-        }
-        quotaReserved = true;
-      } catch {
-        let qRes: any = null;
-        if (effectiveTenant) {
-          qRes = await db.prepare(
-            `UPDATE loyalty_rewards
-             SET redeemed_count = COALESCE(redeemed_count, 0) + 1
-             WHERE id = ? AND COALESCE(is_active, 1) = 1
-               AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
-               AND (stock IS NULL OR stock <= 0 OR COALESCE(redeemed_count, 0) < stock)`
-          ).bind(id, effectiveTenant).run().catch(() => null);
-        }
-        if (!qRes && allowUnscopedWrite) {
-          qRes = await db.prepare(
-            `UPDATE loyalty_rewards
-             SET redeemed_count = COALESCE(redeemed_count, 0) + 1
-             WHERE id = ? AND COALESCE(is_active, 1) = 1
-               AND (stock IS NULL OR stock <= 0 OR COALESCE(redeemed_count, 0) < stock)`
-          ).bind(id).run().catch(() => null);
-        }
-        if (qRes && (qRes?.meta?.changes ?? 1) === 0) {
-          return c.json({ success: false, error: 'Reward max redemptions reached' }, 409);
-        }
-        quotaReserved = Boolean(qRes);
-      }
-      if (effectiveTenant) {
-        await db.prepare(
-          "UPDATE rewards SET stock = stock - 1 WHERE id = ? AND stock IS NOT NULL AND stock >= 1 AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?"
-        ).bind(id, effectiveTenant).run().catch(async () => {
-          if (allowUnscopedWrite) {
-            await db.prepare(
-              'UPDATE rewards SET stock = stock - 1 WHERE id = ? AND stock IS NOT NULL AND stock >= 1'
-            ).bind(id).run().catch(() => {});
-          }
-        });
-      } else {
-        await db.prepare(
-          'UPDATE rewards SET stock = stock - 1 WHERE id = ? AND stock IS NOT NULL AND stock >= 1'
-        ).bind(id).run().catch(() => {});
-      }
-    }
-
-    const rollbackQuotaReservation = async () => {
-      if (!quotaReserved) return;
-      if (fromRewardsTable) {
-        if (effectiveTenant) {
-          await db.prepare(
-            "UPDATE rewards SET stock = COALESCE(stock, 0) + 1 WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?"
-          ).bind(id, effectiveTenant).run().catch(async () => {
-            if (allowUnscopedWrite) {
-              await db.prepare('UPDATE rewards SET stock = COALESCE(stock, 0) + 1 WHERE id = ?').bind(id).run().catch(() => {});
-            }
-          });
-        } else {
-          await db.prepare('UPDATE rewards SET stock = COALESCE(stock, 0) + 1 WHERE id = ?').bind(id).run().catch(() => {});
-        }
-      } else if (effectiveTenant) {
-        await db.prepare(
-          "UPDATE loyalty_rewards SET current_redemptions = MAX(0, COALESCE(current_redemptions, 1) - 1) WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?"
-        ).bind(id, effectiveTenant).run().catch(async () => {
-          if (allowUnscopedWrite) {
-            await db.prepare('UPDATE loyalty_rewards SET current_redemptions = MAX(0, COALESCE(current_redemptions, 1) - 1) WHERE id = ?').bind(id).run().catch(async () => {
-              await db.prepare('UPDATE loyalty_rewards SET redeemed_count = MAX(0, COALESCE(redeemed_count, 1) - 1) WHERE id = ?').bind(id).run().catch(() => {});
-            });
-          }
-        });
-      } else {
-        await db.prepare('UPDATE loyalty_rewards SET current_redemptions = MAX(0, COALESCE(current_redemptions, 1) - 1) WHERE id = ?').bind(id).run().catch(async () => {
-          await db.prepare('UPDATE loyalty_rewards SET redeemed_count = MAX(0, COALESCE(redeemed_count, 1) - 1) WHERE id = ?').bind(id).run().catch(() => {});
-        });
-      }
-    };
-
     const transactionId = crypto.randomUUID();
     const pointsChange = -pointsCost;
-    let authoritativeBalance = currentPoints + pointsChange;
-
-    const deductFromCustomersOnly = async () => {
-      try {
-        let custDeduct: any;
-        if (effectiveTenant) {
-          try {
-            custDeduct = await db.prepare(
-              `UPDATE customers
-               SET loyalty_points = loyalty_points - ?, updated_at = ?
-               WHERE id = ? AND COALESCE(loyalty_points, 0) >= ?
-                 AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?`
-            ).bind(pointsCost, now, customerId, pointsCost, effectiveTenant).run();
-          } catch {
-            if (!allowUnscopedWrite) {
-              await rollbackQuotaReservation();
-              return false;
-            }
-            custDeduct = await db.prepare(
-              `UPDATE customers
-               SET loyalty_points = loyalty_points - ?, updated_at = ?
-               WHERE id = ? AND COALESCE(loyalty_points, 0) >= ?`
-            ).bind(pointsCost, now, customerId, pointsCost).run();
-          }
-        } else {
-          custDeduct = await db.prepare(
-            `UPDATE customers
-             SET loyalty_points = loyalty_points - ?, updated_at = ?
-             WHERE id = ? AND COALESCE(loyalty_points, 0) >= ?`
-          ).bind(pointsCost, now, customerId, pointsCost).run();
-        }
-        if ((custDeduct?.meta?.changes ?? 1) === 0) {
-          await rollbackQuotaReservation();
-          return false;
-        }
-        const postCust = await db.prepare(
-          'SELECT loyalty_points FROM customers WHERE id = ? LIMIT 1'
-        ).bind(customerId).first<{ loyalty_points?: number }>().catch(() => null);
-        if (typeof postCust?.loyalty_points === 'number') {
-          authoritativeBalance = Number(postCust.loyalty_points);
-        }
-      } catch {
-        await rollbackQuotaReservation();
-        return false;
-      }
-      return true;
-    };
-
-    if (usingCustomersFallback) {
-      const ok = await deductFromCustomersOnly();
-      if (!ok) {
-        return c.json({ success: false, error: 'Insufficient points' }, 409);
-      }
-    } else {
-      try {
-        let deductRes: any;
-        if (effectiveTenant) {
-          try {
-            deductRes = await db.prepare(
-              `UPDATE loyalty_accounts
-               SET current_points = current_points - ?, last_activity_at = ?, updated_at = ?
-               WHERE (id = ? OR customer_id = ?) AND COALESCE(current_points, 0) >= ?
-                 AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?`
-            ).bind(pointsCost, now, now, accountId, customerId, pointsCost, effectiveTenant).run();
-          } catch {
-            if (!allowUnscopedWrite) {
-              await rollbackQuotaReservation();
-              return c.json({ success: false, error: 'Insufficient points' }, 409);
-            }
-            deductRes = await db.prepare(
-              `UPDATE loyalty_accounts
-               SET current_points = current_points - ?, last_activity_at = ?, updated_at = ?
-               WHERE (id = ? OR customer_id = ?) AND COALESCE(current_points, 0) >= ?`
-            ).bind(pointsCost, now, now, accountId, customerId, pointsCost).run();
-          }
-        } else {
-          deductRes = await db.prepare(
-            `UPDATE loyalty_accounts
-             SET current_points = current_points - ?, last_activity_at = ?, updated_at = ?
-             WHERE (id = ? OR customer_id = ?) AND COALESCE(current_points, 0) >= ?`
-          ).bind(pointsCost, now, now, accountId, customerId, pointsCost).run();
-        }
-        if ((deductRes?.meta?.changes ?? 1) === 0) {
-          await rollbackQuotaReservation();
-          return c.json({ success: false, error: 'Insufficient points' }, 409);
-        }
-        if (effectiveTenant) {
-          await db.prepare(
-            `UPDATE customers
-             SET loyalty_points = MAX(0, COALESCE(loyalty_points, 0) - ?), updated_at = ?
-             WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?`
-          ).bind(pointsCost, now, customerId, effectiveTenant).run().catch(async () => {
-            if (allowUnscopedWrite) {
-              await db.prepare(
-                `UPDATE customers
-                 SET loyalty_points = MAX(0, COALESCE(loyalty_points, 0) - ?), updated_at = ?
-                 WHERE id = ?`
-              ).bind(pointsCost, now, customerId).run().catch(() => {});
-            }
-          });
-        } else {
-          await db.prepare(
-            `UPDATE customers
-             SET loyalty_points = MAX(0, COALESCE(loyalty_points, 0) - ?), updated_at = ?
-             WHERE id = ?`
-          ).bind(pointsCost, now, customerId).run().catch(() => {});
-        }
-        const postAcct = await db.prepare(
-          'SELECT current_points FROM loyalty_accounts WHERE id = ? OR customer_id = ? LIMIT 1'
-        ).bind(accountId, customerId).first<{ current_points?: number }>().catch(() => null);
-        if (typeof postAcct?.current_points === 'number') {
-          authoritativeBalance = Number(postAcct.current_points);
-        }
-      } catch {
-        const ok = await deductFromCustomersOnly();
-        if (!ok) {
-          return c.json({ success: false, error: 'Insufficient points' }, 409);
-        }
-      }
-    }
-
-    await recordLoyaltyTransactionDualWrite(db, {
-      txId: transactionId,
-      accountId,
-      customerId,
-      type: 'redeem',
-      points: pointsChange,
-      balanceAfter: authoritativeBalance,
-      orderId: body.orderId || null,
-      rewardId: id,
-      description: `Redeemed: ${rewardName}`,
-      reason: `Redeemed: ${rewardName}`,
-      idempotencyKey: body.idempotencyKey ?? null,
-      tenantId: resolvedRedeemTenant,
-      now,
-    });
-
-    if (!quotaReserved && !fromRewardsTable) {
-      try {
-        await db.prepare(
-          "UPDATE loyalty_rewards SET current_redemptions = COALESCE(current_redemptions, 0) + 1 WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?"
-        ).bind(id, effectiveTenant).run();
-      } catch {
-        if (allowUnscopedWrite) {
-          try {
-            await db.prepare(
-              'UPDATE loyalty_rewards SET current_redemptions = COALESCE(current_redemptions, 0) + 1 WHERE id = ?'
-            ).bind(id).run();
-          } catch {
-            await db.prepare(
-              'UPDATE loyalty_rewards SET redeemed_count = COALESCE(redeemed_count, 0) + 1 WHERE id = ?'
-            ).bind(id).run().catch(() => {});
-          }
-        } else {
-          await db.prepare(
-            "UPDATE loyalty_rewards SET redeemed_count = COALESCE(redeemed_count, 0) + 1 WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?"
-          ).bind(id, effectiveTenant).run().catch(() => {});
-        }
-      }
-    }
+    let authoritativeBalance: number;
 
     const writeTenant = effectiveTenant || 'default';
     const voucherRand = new Uint8Array(3);
@@ -927,26 +726,17 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
     const voucherCode = `RWD-${Date.now().toString(36).toUpperCase()}-${voucherSuffix}`;
     const expiresAt = new Date(Date.now() + 30 * 86400000).toISOString();
     try {
-      await db.prepare(
-        `INSERT OR IGNORE INTO loyalty_redemptions (
-          id, customer_id, reward_id, code, points_spent, order_id, status, expires_at, redeemed_at, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`
-      ).bind(`lrd_${transactionId}`, customerId, id, voucherCode, pointsCost, body.orderId || null, expiresAt, now, now).run();
-      await db.prepare('UPDATE loyalty_redemptions SET tenant_id = ? WHERE id = ?').bind(writeTenant, `lrd_${transactionId}`).run().catch(() => {});
-    } catch {
-      // Ignore when loyalty_redemptions is absent in older migration snapshots
-    }
-
-    try {
-      await db.prepare(
-        `INSERT OR IGNORE INTO user_rewards (id, customer_id, reward_id, code, status, expires_at, created_at)
-         SELECT ?, ?, ?, ?, 'active', ?, ?
-         WHERE EXISTS (SELECT 1 FROM customers WHERE id = ?)
-           AND EXISTS (SELECT 1 FROM rewards WHERE id = ?)`
-      ).bind(`uwr_${transactionId}`, customerId, id, voucherCode, expiresAt, now, customerId, id).run();
-      await db.prepare('UPDATE user_rewards SET tenant_id = ? WHERE id = ?').bind(writeTenant, `uwr_${transactionId}`).run().catch(() => {});
-    } catch {
-      // Ignore when user_rewards is absent
+      authoritativeBalance = await redeemRewardAtomically(db, {
+        accountId, customerId, rewardId: id, tenantId: writeTenant,
+        usingCustomersFallback, fromRewardsTable, pointsCost, transactionId,
+        voucherCode, expiresAt, now, rewardName, orderId: body.orderId || null,
+        idempotencyKey: body.idempotencyKey ?? null,
+      });
+    } catch (error) {
+      const conflict = /integer overflow|UNIQUE constraint failed|Redemption conflict/i.test(String(error));
+      return c.json({ success: false, error: conflict
+        ? 'Redemption conflict: points or reward availability changed'
+        : 'Reward redemption unavailable' }, conflict ? 409 : 503);
     }
 
     await writeLoyaltyAuditLog(
@@ -964,12 +754,15 @@ export function registerRewardHandlers(app: OpenAPIHono<{ Bindings: Env }>) {
       success: true,
       data: {
         transactionId,
+        voucherCode,
+        code: voucherCode,
         reward: {
           ...mapRewardRow(reward),
           currentRedemptions: currentRedemptions + 1,
         },
         newBalance: authoritativeBalance,
         expiresAt,
+        expires_at: expiresAt,
       },
     });
   });
