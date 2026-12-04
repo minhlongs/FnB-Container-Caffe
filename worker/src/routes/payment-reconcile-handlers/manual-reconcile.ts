@@ -1,5 +1,6 @@
 import type { Context } from 'hono';
 import { getTenantId, matchesTenantRow } from '../../lib/db';
+import { resolvePayosReconcileCredentials } from '../../lib/merchant-payment';
 import { isHQSuperAdmin } from '../../middleware/tenant';
 import type { Env } from '../../types/env';
 import {
@@ -69,12 +70,13 @@ export async function manualReconcilePayment(c: Context<{ Bindings: Env }>): Pro
     tenant_id: string | null;
     status?: string | null;
     refund_status?: string | null;
+    order_status?: string | null;
     order_payment_status?: string | null;
     reconcile_attempts?: number | null;
     job_attempts?: number | null;
   };
   let existing = await db.prepare(
-    `SELECT p.id, p.order_id, p.transaction_id, p.status, p.refund_status, p.reconcile_attempts, o.tenant_id, o.payment_status AS order_payment_status, j.attempts AS job_attempts
+    `SELECT p.id, p.order_id, p.transaction_id, p.status, p.refund_status, p.reconcile_attempts, o.tenant_id, o.status AS order_status, o.payment_status AS order_payment_status, j.attempts AS job_attempts
      FROM payments p
      JOIN orders o ON o.id = p.order_id
      LEFT JOIN payment_reconciliation_jobs j ON j.payment_id = p.id
@@ -91,7 +93,7 @@ export async function manualReconcilePayment(c: Context<{ Bindings: Env }>): Pro
   }
   if (!existing) {
     existing = await db.prepare(
-      `SELECT p.id, p.order_id, p.transaction_id, p.status, p.refund_status, o.tenant_id, o.payment_status AS order_payment_status
+      `SELECT p.id, p.order_id, p.transaction_id, p.status, p.refund_status, o.tenant_id, o.status AS order_status, o.payment_status AS order_payment_status
        FROM payments p
        JOIN orders o ON o.id = p.order_id
        WHERE p.id = ?`
@@ -111,18 +113,30 @@ export async function manualReconcilePayment(c: Context<{ Bindings: Env }>): Pro
   }
   const tenantId = existing.tenant_id && String(existing.tenant_id).trim() ? String(existing.tenant_id).trim() : 'default';
 
+  const payStatus = String(existing.status ?? '').trim().toLowerCase();
+  const refStatus = String(existing.refund_status ?? '').trim().toLowerCase();
+  const ordStatus = String(existing.order_status ?? '').trim().toLowerCase();
+  const ordPayStatus = String(existing.order_payment_status ?? '').trim().toLowerCase();
+  const isTerminalOrder = ['cancelled', 'canceled', 'rejected', 'failed', 'expired', 'refunded'].includes(ordStatus);
+  const isSplitBrain =
+    (payStatus === 'paid' || payStatus === 'completed') &&
+    !isTerminalOrder &&
+    ordPayStatus !== '' &&
+    !['paid', 'completed', 'partially_refunded', 'refunded'].includes(ordPayStatus);
   const isAlreadySettled =
-    existing.status === 'paid' ||
-    existing.status === 'completed' ||
-    existing.status === 'refunded' ||
-    existing.refund_status === 'completed' ||
-    existing.order_payment_status === 'paid' ||
-    existing.order_payment_status === 'refunded';
+    !isSplitBrain &&
+    (payStatus === 'paid' ||
+      payStatus === 'completed' ||
+      payStatus === 'refunded' ||
+      refStatus === 'completed' ||
+      refStatus === 'partial' ||
+      ordPayStatus === 'paid' ||
+      ordPayStatus === 'completed' ||
+      ordPayStatus === 'partially_refunded' ||
+      ordPayStatus === 'refunded');
 
-  const clientId = String(c.env.PAYOS_CLIENT_ID ?? '');
-  const apiKey = String(c.env.PAYOS_API_KEY ?? '');
-  const checksumKey = String(c.env.PAYOS_CHECKSUM_KEY ?? '');
-  if (isAlreadySettled && (!clientId || !apiKey || !checksumKey)) {
+  const creds = await resolvePayosReconcileCredentials(db, c.env, tenantId);
+  if (isAlreadySettled && !creds) {
     return c.json({
       paymentId: existing.id,
       orderId: existing.order_id,
@@ -130,7 +144,7 @@ export async function manualReconcilePayment(c: Context<{ Bindings: Env }>): Pro
       outcome: 'skipped_already_settled',
     }, 200);
   }
-  if (!isAlreadySettled && (!clientId || !apiKey || !checksumKey)) {
+  if (!isAlreadySettled && !creds) {
     return c.json({
       paymentId: existing.id,
       orderId: existing.order_id,
@@ -156,11 +170,12 @@ export async function manualReconcilePayment(c: Context<{ Bindings: Env }>): Pro
     const result = await reconcilePayOSPayment({
       db,
       kv,
+      env: c.env as unknown as Record<string, unknown>,
       paymentId: existing.id,
       tenantId,
-      clientId,
-      apiKey,
-      checksumKey,
+      clientId: creds!.clientId,
+      apiKey: creds!.apiKey,
+      checksumKey: creds!.checksumKey,
       source: 'manual',
     });
 

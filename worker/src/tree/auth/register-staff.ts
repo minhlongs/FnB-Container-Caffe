@@ -8,6 +8,7 @@ import { staffSessionErrorResponse, staffTenant } from '../../lib/staff-session'
 import { createStaffIdentity } from '../../lib/staff-login-identity';
 import { authenticateRequest } from '../../lib/staff-session-auth';
 import type { Env } from '../../types/env';
+import { assertTenantResourceLimit } from '../../lib/saas-entitlement';
 import { registerStaffSchema } from '../../lib/validators';
 import { generateId, parseJSON } from './helpers';
 
@@ -27,7 +28,8 @@ export async function registerStaff(
       const first = parsed.error.issues[0];
       return errorResponse(first.message, 400);
     }
-    const { email, password, name, phone, role, tenant_id } = parsed.data;
+    const { email: rawEmail, password, name, phone, role, tenant_id } = parsed.data;
+    const email = rawEmail.trim().toLowerCase();
     const rawBodyObj = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     const bodyStoreOverride = String(
       tenant_id ||
@@ -79,9 +81,29 @@ export async function registerStaff(
     }
 
     const authKV = env.AUTH_KV as import('@cloudflare/workers-types').KVNamespace | undefined;
-    const existingUser = authKV ? await authKV.get(`user:${email}`) : null;
+    const existingUser = authKV
+      ? ((await authKV.get(`user:${email}`)) || (rawEmail !== email ? await authKV.get(`user:${rawEmail}`) : null))
+      : null;
     if (existingUser) {
       return errorResponse('Email đã được đăng ký', 409);
+    }
+
+    const effectiveTargetTenant = isHqAdmin ? (requestedTenant || actorTenant || 'default') : actorTenant;
+    const db = (env as unknown as Env).AURA_DB;
+    if (db) {
+      const staffLimitCheck = await assertTenantResourceLimit(db, effectiveTargetTenant, 'staff');
+      if (!staffLimitCheck.allowed) {
+        return jsonResponse(
+          {
+            success: false,
+            code: staffLimitCheck.code,
+            error: staffLimitCheck.message,
+            limit: staffLimitCheck.limit,
+            currentUsage: staffLimitCheck.currentUsage,
+          },
+          staffLimitCheck.status || 402
+        );
+      }
     }
 
     const hashedPassword = await hashPassword(password);

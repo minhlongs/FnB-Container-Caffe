@@ -147,9 +147,21 @@ describe('Phase 44 Slice AQ1 — Birthday Loyalty, POS Customer Lookup, Admin QR
         .prepare('INSERT INTO customers (id, name, phone, birthday, tenant_id) VALUES (?, ?, ?, ?, ?)')
         .run('cust-2d', 'Two Days Out', '0901111333', bday2DaysOut, 'default');
 
-      const env = createMockEnv({ AURA_DB: db, AUTH_KV: undefined as unknown as KVNamespace });
+      const cust5Token = await generateJWT(
+        { id: 'cust-5d', sub: 'cust-5d', name: 'Five Days Out', role: 'customer', tenantId: 'default' },
+        TEST_JWT_SECRET,
+        3600
+      );
+      const cust2Token = await generateJWT(
+        { id: 'cust-2d', sub: 'cust-2d', name: 'Two Days Out', role: 'customer', tenantId: 'default' },
+        TEST_JWT_SECRET,
+        3600
+      );
+      const env = createMockEnv({ AURA_DB: db, JWT_SECRET: TEST_JWT_SECRET, AUTH_KV: undefined as unknown as KVNamespace });
 
-      const check5Res = await birthdayRouter.request('http://localhost/check?customer_id=cust-5d', {}, env);
+      const check5Res = await birthdayRouter.request('http://localhost/check?customer_id=cust-5d', {
+        headers: { Authorization: `Bearer ${cust5Token}` },
+      }, env);
       expect(check5Res.status).toBe(200);
       const check5Json = (await check5Res.json()) as { data: { eligible: boolean } };
       expect(check5Json.data.eligible).toBe(false);
@@ -158,14 +170,16 @@ describe('Phase 44 Slice AQ1 — Birthday Loyalty, POS Customer Lookup, Admin QR
         'http://localhost/redeem',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust5Token}` },
           body: JSON.stringify({ customer_id: 'cust-5d' }),
         },
         env
       );
       expect(redeem5Res.status).toBe(400);
 
-      const check2Res = await birthdayRouter.request('http://localhost/check?customer_id=cust-2d', {}, env);
+      const check2Res = await birthdayRouter.request('http://localhost/check?customer_id=cust-2d', {
+        headers: { Authorization: `Bearer ${cust2Token}` },
+      }, env);
       expect(check2Res.status).toBe(200);
       const check2Json = (await check2Res.json()) as { data: { eligible: boolean; discount_percent: number } };
       expect(check2Json.data.eligible).toBe(true);
@@ -175,7 +189,7 @@ describe('Phase 44 Slice AQ1 — Birthday Loyalty, POS Customer Lookup, Admin QR
         'http://localhost/redeem',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cust2Token}` },
           body: JSON.stringify({ customer_id: 'cust-2d' }),
         },
         env
@@ -266,20 +280,23 @@ describe('Phase 44 Slice AQ1 — Birthday Loyalty, POS Customer Lookup, Admin QR
     it('enforces positive RBAC allowlist on PUT /config and POST /redeem', async () => {
       const sqlite = setupBirthdayDb();
       const db = createSqliteD1Adapter(sqlite);
-      const env = createMockEnv({ AURA_DB: db, JWT_SECRET: '' });
+      const env = createMockEnv({ AURA_DB: db, JWT_SECRET: TEST_JWT_SECRET });
+      const driverToken = await generateJWT(
+        { id: 'u-driver', role: 'customer', tenantId: 'default' },
+        TEST_JWT_SECRET
+      );
 
       const app = new Hono<{ Bindings: Env }>();
-      app.use('*', async (c, next) => {
-        c.set('user' as never, { id: 'u-driver', role: 'driver', tenantId: 'default' } as never);
-        await next();
-      });
       app.route('/birthday', birthdayRouter);
 
       const configRes = await app.request(
         'http://localhost/birthday/config',
         {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${driverToken}`,
+          },
           body: JSON.stringify({ discountPercent: 20 }),
         },
         env
@@ -290,7 +307,10 @@ describe('Phase 44 Slice AQ1 — Birthday Loyalty, POS Customer Lookup, Admin QR
         'http://localhost/birthday/redeem',
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${driverToken}`,
+          },
           body: JSON.stringify({ customer_id: 'cust-any' }),
         },
         env
@@ -412,9 +432,15 @@ describe('Phase 44 Slice AQ1 — Birthday Loyalty, POS Customer Lookup, Admin QR
           is_active INTEGER DEFAULT 1,
           auth_version INTEGER DEFAULT 1
         );
+        CREATE TABLE saas_tenants (
+          id TEXT PRIMARY KEY,
+          slug TEXT UNIQUE NOT NULL,
+          status TEXT DEFAULT 'active'
+        );
         CREATE TABLE cafe_tables (
           id TEXT PRIMARY KEY,
           table_number TEXT NOT NULL,
+          code TEXT,
           zone TEXT DEFAULT 'indoor',
           capacity INTEGER DEFAULT 4,
           status TEXT DEFAULT 'Available',
@@ -424,21 +450,24 @@ describe('Phase 44 Slice AQ1 — Birthday Loyalty, POS Customer Lookup, Admin QR
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           table_id TEXT UNIQUE,
           slug TEXT,
+          tenant_id TEXT DEFAULT 'default',
           updated_at TEXT
         );
       `);
 
+      sqlite.prepare('INSERT INTO saas_tenants (id, slug, status) VALUES (?, ?, ?)').run('store-a', 'store-a', 'active');
+      sqlite.prepare('INSERT INTO saas_tenants (id, slug, status) VALUES (?, ?, ?)').run('store-b', 'store-b', 'active');
       sqlite.prepare('INSERT INTO users (id, name, role, tenant_id, is_active, auth_version) VALUES (?, ?, ?, ?, 1, 1)')
         .run('mgr-b', 'Manager B', 'manager', 'store-b');
-      sqlite.prepare('INSERT INTO cafe_tables (id, table_number, zone, status, tenant_id) VALUES (?, ?, ?, ?, ?)')
-        .run('tbl-a-1', 'T01', 'indoor', 'Available', 'store-a');
-      sqlite.prepare('INSERT INTO cafe_tables (id, table_number, zone, status, tenant_id) VALUES (?, ?, ?, ?, ?)')
-        .run('tbl-b-1', 'T01', 'indoor', 'Available', 'store-b');
+      sqlite.prepare('INSERT INTO cafe_tables (id, table_number, code, zone, status, tenant_id) VALUES (?, ?, ?, ?, ?, ?)')
+        .run('tbl-a-1', 'T01', 'T01', 'indoor', 'Available', 'store-a');
+      sqlite.prepare('INSERT INTO cafe_tables (id, table_number, code, zone, status, tenant_id) VALUES (?, ?, ?, ?, ?, ?)')
+        .run('tbl-b-1', 'T01', 'T01', 'indoor', 'Available', 'store-b');
 
       // Both tenants have colliding slug 'shared-t01' in table_qr_codes
-      sqlite.prepare('INSERT INTO table_qr_codes (table_id, slug) VALUES (?, ?)').run('tbl-a-1', 'shared-t01');
-      sqlite.prepare('INSERT INTO table_qr_codes (table_id, slug) VALUES (?, ?)').run('tbl-b-1', 'shared-t01');
-      sqlite.prepare('INSERT INTO table_qr_codes (table_id, slug) VALUES (?, ?)').run('tbl-a-only', 'only-store-a');
+      sqlite.prepare('INSERT INTO table_qr_codes (table_id, slug, tenant_id) VALUES (?, ?, ?)').run('tbl-a-1', 'shared-t01', 'store-a');
+      sqlite.prepare('INSERT INTO table_qr_codes (table_id, slug, tenant_id) VALUES (?, ?, ?)').run('tbl-b-1', 'shared-t01', 'store-b');
+      sqlite.prepare('INSERT INTO table_qr_codes (table_id, slug, tenant_id) VALUES (?, ?, ?)').run('tbl-a-only', 'only-store-a', 'store-a');
 
       const db = createSqliteD1Adapter(sqlite);
       const env = createMockEnv({

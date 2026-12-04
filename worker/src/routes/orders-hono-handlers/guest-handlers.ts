@@ -7,9 +7,16 @@ import { rateLimitMiddleware, ORDER_RATE_LIMIT } from '../../middleware/rate-lim
 import { createLogger } from '../../middleware/logger';
 import { makeOrderId } from './types';
 import { createOrderFromAlias } from '../../../../packages/domain/order/commands/create-order-alias';
+import { hashOrderToken } from '../../../../packages/domain/customer/policies/order-ownership-policy';
 import { resolveOrderCreationScope, resolveOrderCreationTable, OrderCreationError } from '../../../../packages/domain/order/policies/order-creation-scope';
+import { assertTenantWritable } from '../../lib/saas-entitlement';
 
 const log = createLogger({ route: 'guest-orders' });
+
+function generateOrderToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(24));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
 
 export async function handleGuestCheckin(c: Context<{ Bindings: Env }>) {
   const db = c.env.AURA_DB;
@@ -25,6 +32,18 @@ export async function handleGuestCheckin(c: Context<{ Bindings: Env }>) {
   try {
     const scope = await resolveOrderCreationScope(c.req.raw, c.env);
     tenantId = scope.tenantId;
+    const writeCheck = await assertTenantWritable(db, tenantId);
+    if (!writeCheck.allowed) {
+      return c.json(
+        {
+          success: false,
+          code: writeCheck.code,
+          error: writeCheck.message,
+          upgradeRequired: true,
+        },
+        writeCheck.status ?? 402
+      );
+    }
     const id = await resolveOrderCreationTable(db, data.table_id, tenantId);
     if (!id) return c.json({ success: false, error: 'Bàn không tồn tại' }, 404);
     tableRow = { id, table_number: data.table_id };
@@ -59,66 +78,165 @@ export async function handleGuestCheckin(c: Context<{ Bindings: Env }>) {
   const tblTenantClause = effectiveTableTenant === 'default'
     ? "AND (tenant_id = ?2 OR tenant_id IS NULL OR tenant_id = '' OR TRIM(tenant_id) = '')"
     : 'AND (tenant_id = ?2 OR TRIM(tenant_id) = ?2)';
-  let tableClaimStmt = db.prepare(
-    `UPDATE cafe_tables SET status = 'Occupied', current_order_id = ?3, updated_at = CURRENT_TIMESTAMP WHERE id = ?1 ${tblTenantClause} AND LOWER(TRIM(COALESCE(status, ''))) = 'available'`
-  ).bind(tableRow.id, effectiveTableTenant, orderId);
-  let tableUpdateResult: { success?: boolean; changes?: number; meta?: { changes?: number } };
-  try {
-    tableUpdateResult = (await tableClaimStmt.run()) as { success?: boolean; changes?: number; meta?: { changes?: number } };
-  } catch {
-    try {
-      tableClaimStmt = db.prepare(
+  // Capability token for this guest order: only its SHA-256 digest is stored, the
+  // plaintext is returned once so the guest can re-open or claim the order later.
+  const orderToken = generateOrderToken();
+  const guestTokenHash = await hashOrderToken(orderToken);
+
+  const buildClaimStmt = (variant: 0 | 1 | 2) => {
+    if (variant === 0) {
+      return db.prepare(
+        `UPDATE cafe_tables SET status = 'Occupied', current_order_id = ?3, updated_at = CURRENT_TIMESTAMP WHERE id = ?1 ${tblTenantClause} AND LOWER(TRIM(COALESCE(status, ''))) = 'available'`
+      ).bind(tableRow.id, effectiveTableTenant, orderId);
+    }
+    if (variant === 1) {
+      return db.prepare(
         `UPDATE cafe_tables SET status = 'Occupied', updated_at = CURRENT_TIMESTAMP WHERE id = ?1 ${tblTenantClause} AND LOWER(TRIM(COALESCE(status, ''))) = 'available'`
       ).bind(tableRow.id, effectiveTableTenant);
-      tableUpdateResult = (await tableClaimStmt.run()) as { success?: boolean; changes?: number; meta?: { changes?: number } };
-    } catch {
-      tableClaimStmt = db.prepare(
-        `UPDATE cafe_tables SET status = 'Occupied' WHERE id = ?1 ${tblTenantClause} AND LOWER(TRIM(COALESCE(status, ''))) = 'available'`
-      ).bind(tableRow.id, effectiveTableTenant);
-      tableUpdateResult = (await tableClaimStmt.run()) as { success?: boolean; changes?: number; meta?: { changes?: number } };
     }
-  }
+    return db.prepare(
+      `UPDATE cafe_tables SET status = 'Occupied' WHERE id = ?1 ${tblTenantClause} AND LOWER(TRIM(COALESCE(status, ''))) = 'available'`
+    ).bind(tableRow.id, effectiveTableTenant);
+  };
 
-  const changes = tableUpdateResult.meta?.changes ?? tableUpdateResult.changes ?? 0;
-  if (tableUpdateResult.success === false || changes === 0) {
-    return c.json({ success: false, error: 'Bàn đang được sử dụng, vui lòng chọn bàn khác' }, 409);
-  }
-
-  const orderInsertStmt = db.prepare(
-    `INSERT INTO orders (id, customer_name, customer_phone, table_id, items, total, status, payment_method, notes, order_type, tenant_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'pending', 'cod', ?, 'dine_in', ?, ?, ?)`
-  ).bind(
-    orderId, data.customer_name, data.customer_phone, tableRow.id,
-    JSON.stringify([]), 0,
-    'Khách QR - cho don mon', effectiveTableTenant, now, now
-  );
-  try {
-    if ('idx' in (orderInsertStmt as unknown as Record<string, unknown>) && typeof db.batch === 'function') {
-      const claimedTableStmt = Object.assign(
-        Object.create(Object.getPrototypeOf(tableClaimStmt)),
-        tableClaimStmt,
-        { run: async () => tableUpdateResult }
+  const buildInsertStmt = (legacy: boolean, guardClaimChanges: boolean) => {
+    if (!legacy) {
+      const sql = guardClaimChanges
+        ? `INSERT INTO orders (id, customer_name, customer_phone, table_id, items, total, status, payment_method, notes, order_type, guest_token_hash, tenant_id, created_at, updated_at)
+           SELECT ?, ?, ?, ?, ?, ?, 'pending', 'cod', ?, 'dine_in', ?, ?, ?, ?
+           WHERE changes() = 1`
+        : `INSERT INTO orders (id, customer_name, customer_phone, table_id, items, total, status, payment_method, notes, order_type, guest_token_hash, tenant_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'pending', 'cod', ?, 'dine_in', ?, ?, ?, ?)`;
+      return db.prepare(sql).bind(
+        orderId, data.customer_name, data.customer_phone, tableRow.id,
+        JSON.stringify([]), 0,
+        'Khách QR - cho don mon', guestTokenHash, effectiveTableTenant, now, now
       );
-      await db.batch([claimedTableStmt, orderInsertStmt]);
-    } else {
-      await orderInsertStmt.run();
     }
-  } catch (insertError) {
+    const sql = guardClaimChanges
+      ? `INSERT INTO orders (id, customer_name, customer_phone, table_id, items, total, status, payment_method, notes, order_type, tenant_id, created_at, updated_at)
+         SELECT ?, ?, ?, ?, ?, ?, 'pending', 'cod', ?, 'dine_in', ?, ?, ?
+         WHERE changes() = 1`
+      : `INSERT INTO orders (id, customer_name, customer_phone, table_id, items, total, status, payment_method, notes, order_type, tenant_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', 'cod', ?, 'dine_in', ?, ?, ?)`;
+    return db.prepare(sql).bind(
+      orderId, data.customer_name, data.customer_phone, tableRow.id,
+      JSON.stringify([]), 0,
+      'Khách QR - cho don mon', effectiveTableTenant, now, now
+    );
+  };
+
+  const releaseClaimedTableSafely = async () => {
     try {
       await db
         .prepare(
-          `UPDATE cafe_tables SET status = 'Available', current_order_id = NULL WHERE id = ?1 ${tblTenantClause} AND (current_order_id = ?3 OR current_order_id IS NULL)`
+          `UPDATE cafe_tables SET status = 'Available', current_order_id = NULL WHERE id = ?1 ${tblTenantClause} AND current_order_id = ?3`
         )
         .bind(tableRow.id, effectiveTableTenant, orderId)
         .run();
     } catch {
-      await db
-        .prepare(`UPDATE cafe_tables SET status = 'Available' WHERE id = ?1 ${tblTenantClause}`)
-        .bind(tableRow.id, effectiveTableTenant)
-        .run()
-        .catch(() => {});
+      try {
+        await db
+          .prepare(
+            `UPDATE cafe_tables
+             SET status = 'Available'
+             WHERE id = ?1 ${tblTenantClause}
+               AND NOT EXISTS (
+                 SELECT 1 FROM orders
+                 WHERE table_id = ?1
+                   AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?2
+                   AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('completed', 'cancelled', 'canceled', 'failed', 'expired', 'rejected', 'refunded')
+               )`
+          )
+          .bind(tableRow.id, effectiveTableTenant)
+          .run();
+      } catch {
+        if (effectiveTableTenant === 'default') {
+          await db
+            .prepare(
+              `UPDATE cafe_tables
+               SET status = 'Available'
+               WHERE id = ?1 ${tblTenantClause}
+                 AND NOT EXISTS (
+                   SELECT 1 FROM orders
+                   WHERE table_id = ?1
+                     AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('completed', 'cancelled', 'canceled', 'failed', 'expired', 'rejected', 'refunded')
+                 )`
+            )
+            .bind(tableRow.id, effectiveTableTenant)
+            .run()
+            .catch(() => {});
+        }
+      }
     }
-    throw insertError;
+  };
+
+  let tableUpdateResult: { success?: boolean; changes?: number; meta?: { changes?: number } } | undefined;
+  if (typeof db.batch === 'function') {
+    let claimVariant: 0 | 1 | 2 = 0;
+    let useLegacyInsert = false;
+    try {
+      while (true) {
+        const claimedTableStmt = buildClaimStmt(claimVariant);
+        const orderInsertStmt = buildInsertStmt(useLegacyInsert, true);
+        try {
+          const batchResults = await db.batch([claimedTableStmt, orderInsertStmt]);
+          tableUpdateResult = batchResults?.[0] as { success?: boolean; changes?: number; meta?: { changes?: number } } | undefined;
+          break;
+        } catch (batchErr) {
+          const msg = String((batchErr as Error)?.message ?? batchErr);
+          if (/current_order_id|updated_at/i.test(msg) && claimVariant < 2) {
+            await releaseClaimedTableSafely();
+            claimVariant = (claimVariant + 1) as 0 | 1 | 2;
+            continue;
+          }
+          if (/guest_token_hash/i.test(msg) && !useLegacyInsert) {
+            await releaseClaimedTableSafely();
+            useLegacyInsert = true;
+            continue;
+          }
+          throw batchErr;
+        }
+      }
+    } catch (insertError) {
+      await releaseClaimedTableSafely();
+      throw insertError;
+    }
+
+    const changes = tableUpdateResult?.meta?.changes ?? tableUpdateResult?.changes ?? 0;
+    if (tableUpdateResult?.success === false || changes === 0) {
+      return c.json({ success: false, error: 'Bàn đang được sử dụng, vui lòng chọn bàn khác' }, 409);
+    }
+  } else {
+    try {
+      tableUpdateResult = (await buildClaimStmt(0).run()) as { success?: boolean; changes?: number; meta?: { changes?: number } };
+    } catch {
+      try {
+        tableUpdateResult = (await buildClaimStmt(1).run()) as { success?: boolean; changes?: number; meta?: { changes?: number } };
+      } catch {
+        tableUpdateResult = (await buildClaimStmt(2).run()) as { success?: boolean; changes?: number; meta?: { changes?: number } };
+      }
+    }
+
+    const changes = tableUpdateResult.meta?.changes ?? tableUpdateResult.changes ?? 0;
+    if (tableUpdateResult.success === false || changes === 0) {
+      return c.json({ success: false, error: 'Bàn đang được sử dụng, vui lòng chọn bàn khác' }, 409);
+    }
+
+    try {
+      try {
+        await buildInsertStmt(false, false).run();
+      } catch (firstInsertErr) {
+        if (/guest_token_hash/i.test(String((firstInsertErr as Error)?.message ?? firstInsertErr))) {
+          await buildInsertStmt(true, false).run();
+        } else {
+          throw firstInsertErr;
+        }
+      }
+    } catch (insertError) {
+      await releaseClaimedTableSafely();
+      throw insertError;
+    }
   }
 
   if (c.env?.AUTH_KV) {
@@ -172,7 +290,7 @@ export async function handleGuestCheckin(c: Context<{ Bindings: Env }>) {
     data: {
       id: orderId, table_id: tableRow.id, table_number: String(tableRow.table_number ?? data.table_id),
       customer_name: data.customer_name, customer_phone: data.customer_phone,
-      status: 'pending', total: 0, created_at: now
+      status: 'pending', total: 0, created_at: now, order_token: orderToken
     }
   }, 201);
 }
@@ -194,9 +312,19 @@ export async function handleGuestCheckout(c: Context<{ Bindings: Env }>) {
       notes: body.notes || (fulfillment === 'DINE_IN' ? 'QR guest' : 'Takeaway guest'),
     }, ctx);
     if (!response.ok) return response;
-    const result = await response.json() as { data: { id: string; total: number; payment_method: string } };
-    return c.json({ success: true, order_id: result.data.id, total: result.data.total,
-      fulfillment_type: fulfillment, payment_method: result.data.payment_method }, response.status as 200 | 201,
+    const result = await response.json() as {
+      order_token?: string;
+      data: { id: string; total: number; payment_method: string; order_token?: string };
+    };
+    const guestOrderToken = result.order_token || result.data.order_token;
+    return c.json({
+      success: true,
+      order_id: result.data.id,
+      total: result.data.total,
+      fulfillment_type: fulfillment,
+      payment_method: result.data.payment_method,
+      ...(guestOrderToken ? { order_token: guestOrderToken } : {}),
+    }, response.status as 200 | 201,
     response.headers.get('X-Cache') ? { 'X-Cache': 'HIT' } : undefined);
   } catch (err) {
     log.error('Guest checkout error:', { message: (err as Error).message });

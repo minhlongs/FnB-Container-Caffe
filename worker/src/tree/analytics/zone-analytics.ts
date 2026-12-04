@@ -28,14 +28,21 @@ export async function getZoneStats(
     let results: ZoneRow[] | undefined;
     try {
       const res = await db.prepare(`  SELECT
-    COALESCE(ct.zone, 'Mang đi') AS label,
+    CASE
+      WHEN ct.zone IS NOT NULL AND TRIM(ct.zone) != '' THEN ct.zone
+      WHEN LOWER(TRIM(COALESCE(o.order_type, ''))) = 'delivery' THEN 'Giao hàng'
+      WHEN LOWER(TRIM(COALESCE(o.order_type, ''))) IN ('dine_in', 'dine-in', 'table') THEN 'Tại quán'
+      ELSE 'Mang đi'
+    END AS label,
     COALESCE(SUM(o.total), 0) AS value,
     COUNT(*) AS count
   FROM orders o
   LEFT JOIN cafe_tables ct ON ct.id = o.table_id${tableTenantJoin}
   WHERE o.status != 'cancelled'
     AND o.status NOT IN ('cancelled', 'refunded', 'failed', 'rejected', 'expired')
-    AND COALESCE(o.payment_status, '') != 'refunded'
+    AND LOWER(COALESCE(TRIM(o.status), '')) NOT IN ('cancelled', 'canceled', 'refunded', 'failed', 'rejected', 'expired')
+    AND LOWER(COALESCE(TRIM(o.payment_status), '')) IN ('paid', 'partially_refunded', 'completed')
+    AND NOT (COALESCE(TRIM(o.notes), '') = 'Khách QR - cho don mon' AND COALESCE(TRIM(o.items), '[]') IN ('', '[]'))
     AND o.created_at >= datetime('now', '-' || ? || ' days')${tenantClause}
   GROUP BY label
   ORDER BY value DESC
@@ -51,6 +58,9 @@ export async function getZoneStats(
   LEFT JOIN cafe_tables ct ON ct.id = o.table_id${tableTenantJoin}
   WHERE o.status != 'cancelled'
     AND o.status NOT IN ('cancelled', 'refunded', 'failed', 'rejected', 'expired')
+    AND LOWER(COALESCE(TRIM(o.status), '')) NOT IN ('cancelled', 'canceled', 'refunded', 'failed', 'rejected', 'expired')
+    AND LOWER(COALESCE(TRIM(o.payment_status), '')) IN ('paid', 'partially_refunded', 'completed')
+    AND NOT (COALESCE(TRIM(o.notes), '') = 'Khách QR - cho don mon' AND COALESCE(TRIM(o.items), '[]') IN ('', '[]'))
     AND o.created_at >= datetime('now', '-' || ? || ' days')${tenantClause}
   GROUP BY label
   ORDER BY value DESC
@@ -68,6 +78,7 @@ export async function getZoneStats(
   LEFT JOIN cafe_tables ct ON ct.id = o.table_id
   WHERE o.status != 'cancelled'
     AND o.status NOT IN ('cancelled', 'refunded', 'failed', 'rejected', 'expired')
+    AND LOWER(COALESCE(TRIM(o.status), '')) NOT IN ('cancelled', 'canceled', 'refunded', 'failed', 'rejected', 'expired')
     AND o.created_at >= datetime('now', '-' || ? || ' days')${tenantClause}
   GROUP BY label
   ORDER BY value DESC
@@ -90,6 +101,7 @@ export async function getZoneStats(
   LEFT JOIN tables t ON t.id = o.table_id AND COALESCE(NULLIF(TRIM(t.tenant_id), ''), 'default') = COALESCE(NULLIF(TRIM(o.tenant_id), ''), 'default')
   WHERE o.status != 'cancelled'
     AND o.status NOT IN ('cancelled', 'refunded', 'failed', 'rejected', 'expired')
+    AND LOWER(COALESCE(TRIM(o.status), '')) NOT IN ('cancelled', 'canceled', 'refunded', 'failed', 'rejected', 'expired')
     AND o.created_at >= datetime('now', '-' || ? || ' days')${tenantClause}
   GROUP BY label
   ORDER BY value DESC
@@ -109,6 +121,7 @@ export async function getZoneStats(
   LEFT JOIN tables t ON t.id = o.table_id
   WHERE o.status != 'cancelled'
     AND o.status NOT IN ('cancelled', 'refunded', 'failed', 'rejected', 'expired')
+    AND LOWER(COALESCE(TRIM(o.status), '')) NOT IN ('cancelled', 'canceled', 'refunded', 'failed', 'rejected', 'expired')
     AND o.created_at >= datetime('now', '-' || ? || ' days')${tenantClause}
   GROUP BY label
   ORDER BY value DESC

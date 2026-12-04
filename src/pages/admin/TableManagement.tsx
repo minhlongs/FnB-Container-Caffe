@@ -4,15 +4,53 @@ import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { apiFetch } from '@/lib/api-client';
 import { HelmetHead } from '@/components/seo/HelmetHead';
-import type { CafeTableRow, OrderRow } from './TableManagement-types';
+import { isSameAccountScope, readSessionSnapshot, useClientSessionScope, type SessionSnapshot } from '@/lib/client-session';
+import type { CafeTableRow, OrderRow, TableTransferFeedback } from './TableManagement-types';
 import { STATUS_KEYS_MAP, STATUS_OPTIONS as _STATUS_OPTIONS, ACTIVE_ORDER_STATUSES } from './TableManagement-constants';
 import { TableCard } from './TableManagement-card';
 import { TableFilters } from './TableManagement-filters';
+import { TableTransferDialog } from './table-transfer-dialog';
+
+const TRANSFER_ROLES = new Set(['owner', 'admin', 'manager', 'supervisor', 'staff', 'waiter', 'cashier']);
 
 export type { CafeTableRow, OrderRow };
 
 export default function TableManagementPage() {
-	const { t } = useTranslation();
+	const session = useClientSessionScope();
+	const canTransfer = Boolean(session.token && session.role && TRANSFER_ROLES.has(session.role));
+	const scope = JSON.stringify([session.tenantId, session.userScope, session.role]);
+	const feedbackKey = canTransfer && session.userId ? `aura:table-transfer:${scope}` : null;
+	return <ScopedTableManagement key={JSON.stringify([scope, canTransfer])} {...{ session, canTransfer, feedbackKey }} />;
+}
+
+function ScopedTableManagement({ session, canTransfer, feedbackKey }: {
+	session: SessionSnapshot;
+	canTransfer: boolean;
+	feedbackKey: string | null;
+}) {
+	const { t, i18n } = useTranslation();
+	const [source, setSource] = useState<CafeTableRow | null>(null);
+	const [feedback, setFeedback] = useState<TableTransferFeedback | null>(() => {
+		if (!feedbackKey) return null;
+		try {
+			const raw = sessionStorage.getItem(feedbackKey);
+			const saved = raw ? JSON.parse(raw) as Partial<TableTransferFeedback> | null : null;
+			return saved && (saved.kind === 'success' || saved.kind === 'error') && typeof saved.message === 'string'
+				? { kind: saved.kind, message: saved.message } : null;
+		} catch { return null; }
+	});
+
+	const recordFeedback = (next: TableTransferFeedback | null) => {
+		const current = readSessionSnapshot();
+		if (!current.token || !isSameAccountScope(current, session)) return;
+		setFeedback(next);
+		if (feedbackKey) {
+			try {
+				if (next) sessionStorage.setItem(feedbackKey, JSON.stringify(next));
+				else sessionStorage.removeItem(feedbackKey);
+			} catch { /* Feedback remains visible when browser storage is unavailable. */ }
+		}
+	};
 	const statusLabel = (status: CafeTableRow['status']) =>
 		t(`admin.tableManagement.${STATUS_KEYS_MAP[status]}`, { defaultValue: status, fallback: status });
 
@@ -40,7 +78,7 @@ export default function TableManagementPage() {
 
 	const loadActiveOrders = useCallback(async () => {
 		try {
-			const res = await apiFetch<{ success: boolean; data: unknown }>('/api/orders?limit=20');
+			const res = await apiFetch<{ success: boolean; data: unknown }>('/api/orders?limit=200&order_type=dine_in');
 			const raw = res?.success ? (res.data as unknown) : [];
 			const rows = Array.isArray(raw)
 				? (raw as Array<{ table_id?: string; status: string }>)
@@ -49,7 +87,7 @@ export default function TableManagementPage() {
 					: [];
 			const counts: Record<string, number> = {};
 			for (const o of rows) {
-				if (o.table_id && ACTIVE_ORDER_STATUSES.has(o.status)) {
+				if (o.table_id && ACTIVE_ORDER_STATUSES.has(String(o.status || '').toLowerCase())) {
 					counts[o.table_id] = (counts[o.table_id] || 0) + 1;
 				}
 			}
@@ -75,15 +113,26 @@ export default function TableManagementPage() {
 				body: JSON.stringify({ status }),
 			});
 			setTables((prev) => prev.map((t) => (t.id === id ? { ...t, status } : t)));
-		} catch { /* silent — next poll recovers */ }
+			recordFeedback(null);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : (i18n.language?.startsWith('vi') ? 'Không thể cập nhật trạng thái bàn' : 'Failed to update table status');
+			recordFeedback({ kind: 'error', message: msg });
+		}
 		setUpdating(null);
 	};
 
 	const bulkSetStatus = async (status: CafeTableRow['status']) => {
+		const vi = i18n.language?.startsWith('vi');
+		const confirmMsg = status === 'Available'
+			? (vi ? 'Mở trống tất cả các bàn đang hiển thị?' : 'Release all displayed tables to Available?')
+			: (vi ? 'Đặt trước tất cả các bàn đang hiển thị?' : 'Mark all displayed tables as Reserved?');
+		if (typeof window !== 'undefined' && !window.confirm(confirmMsg)) return;
 		setUpdating('BULK');
 		try {
-			const current = filterStatus !== 'all' ? tables.filter((t) => t.status === filterStatus) : tables;
-			await Promise.all(
+			const current = filterStatus !== 'all'
+				? tables.filter((t) => String(t.status || '').toLowerCase() === filterStatus.toLowerCase())
+				: tables;
+			const settled = await Promise.allSettled(
 				current.map((t) =>
 					apiFetch(`/api/tables/${t.id}/status`, {
 						method: 'PATCH',
@@ -92,6 +141,17 @@ export default function TableManagementPage() {
 					}),
 				),
 			);
+			const failedCount = settled.filter((r) => r.status === 'rejected').length;
+			if (failedCount > 0) {
+				recordFeedback({
+					kind: 'error',
+					message: vi
+						? `Không thể cập nhật ${failedCount}/${current.length} bàn (có thể còn đơn chưa thanh toán).`
+						: `Failed to update ${failedCount}/${current.length} tables (unpaid active orders may exist).`,
+				});
+			} else {
+				recordFeedback(null);
+			}
 			loadTables();
 		} finally { setUpdating(null); }
 	};
@@ -105,7 +165,11 @@ export default function TableManagementPage() {
 				body: JSON.stringify({ status: 'Available' }),
 			});
 			setTables((prev) => prev.map((t) => (t.id === table.id ? { ...t, status: 'Available' as const } : t)));
-		} catch { /* silent — next poll recovers */ }
+			recordFeedback(null);
+		} catch (err) {
+			const msg = err instanceof Error ? err.message : (i18n.language?.startsWith('vi') ? 'Không thể trả bàn (bàn có thể còn đơn chưa thanh toán)' : 'Failed to release table');
+			recordFeedback({ kind: 'error', message: msg });
+		}
 		setUpdating(null);
 	};
 
@@ -148,18 +212,35 @@ export default function TableManagementPage() {
 
 					{!loading && !ordersLoading && (
 						<div className="flex flex-wrap gap-3 mb-4 text-sm">
-							<span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-								<span className="w-2 h-2 rounded-full bg-emerald-400" />
-								{tables.filter((tb) => tb.status === 'Available').length} {t('admin.tableManagement.availableShort')}
+							<span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+								<span className="w-2 h-2 rounded-full bg-emerald-500" />
+								{tables.filter((tb) => String(tb.status || '').toLowerCase() === 'available').length} {t('admin.tableManagement.availableShort')}
 							</span>
-							<span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
-								<span className="w-2 h-2 rounded-full bg-amber-400" />
-								{tables.filter((tb) => tb.status === 'Occupied').length} {t('admin.tableManagement.occupiedShort')}
+							<span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30">
+								<span className="w-2 h-2 rounded-full bg-amber-500" />
+								{tables.filter((tb) => String(tb.status || '').toLowerCase() === 'occupied').length} {t('admin.tableManagement.occupiedShort')}
 							</span>
-							<span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
-								<span className="w-2 h-2 rounded-full bg-sky-400" />
+							<span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30">
+								<span className="w-2 h-2 rounded-full bg-sky-500" />
+								{tables.filter((tb) => String(tb.status || '').toLowerCase() === 'reserved').length} {t('admin.tableManagement.reservedShort', { defaultValue: 'Reserved' })}
+							</span>
+							<span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30">
+								<span className="w-2 h-2 rounded-full bg-red-500" />
+								{tables.filter((tb) => String(tb.status || '').toLowerCase() === 'overdue').length} {t('admin.tableManagement.overdueShort', { defaultValue: 'Overdue' })}
+							</span>
+							<span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30">
+								<span className="w-2 h-2 rounded-full bg-indigo-500" />
 								{Object.values(activeOrderCounts).reduce((s, v) => s + v, 0)} {t('admin.tableManagement.pendingOrdersShort')}
 							</span>
+						</div>
+					)}
+
+					{feedback && (
+						<div className="mb-4 flex flex-wrap items-center gap-3 rounded-lg border border-border bg-surface p-3 text-sm">
+							<p role={feedback.kind === 'error' ? 'alert' : 'status'} className="min-w-0 break-words">{feedback.message}</p>
+							<button type="button" className="underline" onClick={() => recordFeedback(null)}>
+								{i18n.language?.startsWith('vi') ? 'Đóng thông báo' : 'Dismiss notice'}
+							</button>
 						</div>
 					)}
 
@@ -180,7 +261,8 @@ export default function TableManagementPage() {
 											<TableCard key={table.id} table={table} zone={zone}
 												activeCount={activeOrderCounts[table.id] || 0}
 												isUpdating={updating === table.id}
-												onSetStatus={setStatus} onRelease={releaseTable} />
+												onSetStatus={setStatus} onRelease={releaseTable}
+												onTransfer={canTransfer ? setSource : undefined} />
 										))}
 									</div>
 								</section>
@@ -189,6 +271,17 @@ export default function TableManagementPage() {
 					)}
 				</div>
 			</div>
+			{source && (
+				<TableTransferDialog source={source} session={session} onClose={() => setSource(null)}
+					onResult={(result) => {
+						recordFeedback(result);
+						if (result.kind === 'success') {
+							setSource(null);
+							void loadTables();
+							void loadActiveOrders();
+						}
+					}} />
+			)}
 		</>
 	);
 }

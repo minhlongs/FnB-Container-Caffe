@@ -3,8 +3,9 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { resolve } from 'path';
 import { existsSync, copyFileSync } from 'fs';
+import { fileURLToPath } from 'url';
 
-const __rootDir = new URL('.', import.meta.url).pathname;
+const __rootDir = fileURLToPath(new URL('.', import.meta.url));
 
 // The config module loads before Vite's own env system is up, so import.meta.env
 // is undefined here. loadEnv reads .env* directly and is the only supported way
@@ -59,6 +60,13 @@ export default defineConfig(({ mode }) => {
               res.setHeader('Content-Type', 'application/json');
               res.end(JSON.stringify({ success: true }));
               return;
+            }
+            const cleanUrl = (req.url || '').split('?')[0];
+            if (cleanUrl.endsWith('.md') || cleanUrl === '/llms.txt' || cleanUrl === '/llms-full.txt') {
+              res.setHeader('X-Robots-Tag', 'noindex');
+              if (cleanUrl.endsWith('.md')) {
+                res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+              }
             }
             next();
           });

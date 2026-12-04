@@ -19,6 +19,9 @@ export type { CustomerAccount, AccountOptions } from './commands/get-customer-ac
 export { updateConsent, CONSENT_PURPOSES } from './commands/update-consent';
 export type { ConsentUpdate, ConsentRow, ConsentResult } from './commands/update-consent';
 
+export { eraseCustomerPii } from './commands/erase-customer-pii';
+export type { EraseCustomerPiiInput, EraseCustomerPiiResult } from './commands/erase-customer-pii';
+
 export { placeOrder, VALID_CHANNELS } from './commands/place-order';
 export type {
   PlaceOrderInput,
@@ -45,7 +48,9 @@ export type { ComputedTier } from './commands/compute-tier';
 export { applyAccrual, MIN_ORDER_TO_EARN } from './commands/accrual';
 export type { AccrualInput, AccrualResult, AccrualSuccess, AccrualError } from './commands/accrual';
 
-export { reverseAccrual } from './commands/refund-reversal';
+export { reverseRefundTranche } from './commands/refund-tranche';
+export type { RefundTrancheInput, RefundTrancheResult } from './commands/refund-tranche';
+export { reverseAccrual, resolveAccrualRecipient } from './commands/refund-reversal';
 export type { ReversalInput, ReversalResult, ReversalSuccess, ReversalError } from './commands/refund-reversal';
 
 export { computeFrequencyBand, resolveBandPolicy, DEFAULT_BAND_POLICY } from './commands/frequency-band';
@@ -110,7 +115,11 @@ export {
   detectPostVisitCandidates,
   detectCashbackExpiry,
   markExpiryNotified,
+  filterEligibleMarketingCandidates,
+  hasMarketingConsentForChannel,
+  normalizeConsentChannel,
 } from './commands/campaign/detect';
+export type { ConsentChannelInput } from './commands/campaign/detect';
 
 export type {
   CampaignTrigger,

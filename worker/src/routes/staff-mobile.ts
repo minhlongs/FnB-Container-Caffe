@@ -14,7 +14,7 @@ import {
   revokeStaffDevice,
   listStaffDevices,
 } from '@aura/domain-staff';
-import { getKdsMobile, updateKdsStatus } from '@aura/domain-kitchen';
+import { getKdsMobile, updateKdsStatus, markKdsOrderItemReady } from '@aura/domain-kitchen';
 import { getTablesMobile, updateTableStatus } from './tables-mobile';
 import { getOrdersMobile, createOrderMobile, getOrderDetail } from './orders-mobile';
 import { sopMobileRouter } from './sop-mobile';
@@ -44,10 +44,6 @@ const enforceMobileTenantScope = async (c: any, next: () => Promise<void>) => {
   }
   const requested = candidates[0] || '';
   const user = c.get?.('user') as { id?: string; role?: string; tenantId?: string; tenant_id?: string } | undefined;
-  if (user?.id === 'local-staff') {
-    await next();
-    return;
-  }
   if (user && requested) {
     const rawCallerTenant = user.tenantId ?? user.tenant_id;
     const callerTenant = typeof rawCallerTenant === 'string' && rawCallerTenant.trim() ? rawCallerTenant.trim() : 'default';
@@ -88,6 +84,7 @@ const mobileKds = new Hono<{ Bindings: Env }>();
 mobileKds.use('*', requireStaff(ALL_STAFF_ROLES), enforceMobileTenantScope);
 mobileKds.get('/orders', getKdsMobile);
 mobileKds.patch('/orders/:id/status', updateKdsStatus);
+mobileKds.post('/orders/:id/ready', markKdsOrderItemReady);
 staffMobileRouter.route('/kds', mobileKds);
 
 // ── Protected: Notifications (mobile PWA) ──

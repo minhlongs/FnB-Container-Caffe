@@ -1,9 +1,80 @@
 import { createMixpostClient } from '../../lib/mixpost-client';
+import { autoPostPeriod, createClaimedAutoPost } from './auto-post-claim';
 import { matchesTenantRow, resolvePilotStore } from '../../middleware/tenant';
 import type { D1Database } from '@cloudflare/workers-types';
 import type { ProductRow } from './types';
 
-export async function autoPostDailySpecials(env: Record<string, unknown>, tenantOverride?: string): Promise<{ posted: number }> {
+async function resolveStoreSocialBrandAndPhone(
+  db: D1Database,
+  env: Record<string, unknown>,
+  tenantId: string
+): Promise<{ brandName: string; brandTag: string; phone: string }> {
+  let brandName = '';
+  let phone = typeof env.STORE_HOTLINE === 'string' ? env.STORE_HOTLINE.trim() : '';
+
+  if (tenantId && tenantId !== '*') {
+    try {
+      const branding = await db
+        .prepare('SELECT display_name, phone FROM tenant_branding WHERE tenant_id = ? LIMIT 1')
+        .bind(tenantId)
+        .first<{ display_name?: string | null; phone?: string | null }>();
+      if (branding?.display_name && branding.display_name.trim()) {
+        brandName = branding.display_name.trim();
+      }
+      if (!phone && branding?.phone && branding.phone.trim()) {
+        phone = branding.phone.trim();
+      }
+    } catch {
+      // tenant_branding optional
+    }
+
+    if (!brandName) {
+      try {
+        const tenantRow = await db
+          .prepare('SELECT name FROM saas_tenants WHERE id = ? LIMIT 1')
+          .bind(tenantId)
+          .first<{ name?: string | null }>();
+        if (tenantRow?.name && tenantRow.name.trim()) {
+          brandName = tenantRow.name.trim();
+        }
+      } catch {
+        // saas_tenants optional
+      }
+    }
+
+    if (!phone) {
+      try {
+        const locRow = await db
+          .prepare("SELECT phone FROM franchise_locations WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? AND phone IS NOT NULL AND TRIM(phone) != '' LIMIT 1")
+          .bind(tenantId)
+          .first<{ phone?: string | null }>();
+        if (locRow?.phone && locRow.phone.trim()) {
+          phone = locRow.phone.trim();
+        }
+      } catch {
+        // franchise_locations optional
+      }
+    }
+  }
+
+  const finalBrand = brandName || 'Aura Cafe';
+  const normalizedTag = finalBrand
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/đ/gi, 'd')
+    .replace(/[^A-Za-z0-9]+/g, '');
+  return {
+    brandName: finalBrand,
+    brandTag: normalizedTag || 'AuraCafe',
+    phone,
+  };
+}
+
+export async function autoPostDailySpecials(env: Record<string, unknown>, tenantOverride?: string, now = new Date()): Promise<{ posted: number }> {
+  const job = 'daily-specials';
+  const period = autoPostPeriod(job, now);
+  if (!period) return { posted: 0 };
+
   const apiUrl = env.MIXPOST_API_URL as string | undefined;
   const apiToken = env.MIXPOST_API_TOKEN as string | undefined;
   const accountsStr = env.MIXPOST_ACCOUNTS as string | undefined;
@@ -50,10 +121,14 @@ export async function autoPostDailySpecials(env: Record<string, unknown>, tenant
     return { posted: 0 };
   }
 
+  const { brandName, brandTag, phone } = await resolveStoreSocialBrandAndPhone(db, env, tenantId);
   const names = products.map((p: ProductRow) => p.name).join(', ');
-  const content = `☕ Menu Hang Ngay — Aura Cafe: ${names}\n📞 1900 1234\n#AuraCafe #MenuHangNgay`;
+  const hotlineLine = phone ? `\nHotline: ${phone}` : '';
+  const content = `Menu Hàng Ngày — ${brandName}: ${names}${hotlineLine}\n#${brandTag} #MenuHangNgay`;
 
   const client = createMixpostClient(apiUrl, apiToken);
-  await client.createPost({ accounts, content });
-  return { posted: 1 };
+  const posted = await createClaimedAutoPost(
+    db, job, tenantId, period, now, () => client.createPost({ accounts, content }),
+  );
+  return { posted: posted ? 1 : 0 };
 }

@@ -22,6 +22,10 @@ import {
   TabletSmartphone,
   LayoutGrid,
   Package,
+  Settings,
+  TrendingUp,
+  DollarSign,
+  Flame,
 } from 'lucide-react';
 import type { NavSectionData } from './StitchAdminTerminalNew-types';
 
@@ -32,9 +36,11 @@ export const SECTIONS: NavSectionData[] = [
     ],
   },
   {
-    title: 'Vận hành / Operations',
+    title: 'Vận hành',
+    titleKey: 'terminal.section.operations',
     items: [
       { label: 'Đơn hàng', labelEn: 'Orders', to: '/admin/orders', icon: ShoppingCart },
+      { label: 'Bếp / KDS', labelEn: 'Kitchen / KDS', to: '/kds', icon: Flame },
       { label: 'POS', labelEn: 'POS', to: '/admin/pos', icon: CreditCard },
       { label: 'Thực đơn', labelEn: 'Menu', to: '/admin/manage-menu', icon: UtensilsCrossed },
       { label: 'Tồn kho', labelEn: 'Inventory', to: '/admin/inventory', icon: Package },
@@ -46,14 +52,18 @@ export const SECTIONS: NavSectionData[] = [
     ],
   },
   {
-    title: 'Phân tích / Analytics',
+    title: 'Phân tích',
+    titleKey: 'terminal.section.analytics',
     items: [
       { label: 'Phân tích', labelEn: 'Metrics', to: '/admin/metrics', icon: BarChart3 },
       { label: 'Báo cáo', labelEn: 'Sales Reports', to: '/admin/sales-reports', icon: FileBarChart },
+      { label: 'Lãi lỗ & Giá vốn', labelEn: 'P&L & COGS', to: '/admin/revenue-accounting', icon: TrendingUp },
+      { label: 'Nhượng quyền', labelEn: 'Franchise & Royalty', to: '/admin/franchise', icon: DollarSign },
     ],
   },
   {
-    title: 'Tiếp thị / Marketing',
+    title: 'Tiếp thị',
+    titleKey: 'terminal.section.marketing',
     items: [
       { label: 'Chiến dịch', labelEn: 'Campaigns', to: '/admin/campaigns', icon: Megaphone },
       { label: 'Khuyến mãi', labelEn: 'Promotions', to: '/admin/promotions', icon: Percent },
@@ -61,18 +71,34 @@ export const SECTIONS: NavSectionData[] = [
     ],
   },
   {
-    title: 'Giao tiếp / Communication',
+    title: 'Giao tiếp',
+    titleKey: 'terminal.section.communication',
     items: [
       { label: 'Chat', labelEn: 'Chat', to: '/admin/chat', icon: MessageSquare },
     ],
   },
   {
-    title: 'Hệ thống / System',
+    title: 'Hệ thống',
+    titleKey: 'terminal.section.system',
     items: [
+      {
+        label: 'Cài đặt cửa hàng & SaaS',
+        labelEn: 'Store & SaaS Settings',
+        to: '/admin/saas-settings',
+        access: 'merchantAdmin',
+        icon: Settings,
+      },
+      {
+        label: 'HQ Quản trị SaaS',
+        labelEn: 'HQ SaaS Admin',
+        to: '/admin/hq-saas',
+        access: 'hqAdmin',
+        icon: LayoutGrid,
+      },
       { label: 'Nhật ký', labelEn: 'Audit Logs', to: '/admin/audit-logs', icon: ScrollText },
       { label: 'Duyệt Check-in', labelEn: 'Check-in Approve', to: '/admin/checkin-approve', icon: ClipboardCheck },
       { label: 'Đồng bộ ERPNext', labelEn: 'ERPNext Sync', to: '/admin/erpnext-sync', icon: RefreshCw },
-      { label: 'Gói thuê bao', labelEn: 'Subscriptions', to: '/admin/subscriptions', icon: Gem },
+      { label: 'Gói hội viên tại quán', labelEn: 'In-Store Memberships', to: '/admin/subscriptions', icon: Gem },
       { label: 'Hóa đơn', labelEn: 'Invoices', to: '/admin/invoice-history', icon: Receipt },
       { label: 'QR Code', labelEn: 'QR Codes', to: '/admin/generate-qr', icon: QrCode },
       { label: 'Sinh nhật', labelEn: 'Birthday Config', to: '/admin/birthday-config', icon: Cake },
