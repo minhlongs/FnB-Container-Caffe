@@ -103,15 +103,19 @@ function createProductionReplica() {
     CREATE TABLE sop_violations (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL DEFAULT 'default', staff_id TEXT NOT NULL, staff_name TEXT, category TEXT NOT NULL, is_serious INTEGER NOT NULL DEFAULT 0, description TEXT, occurred_at TEXT, recorded_by TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'recorded', discipline_step TEXT, confirmed_by TEXT, confirmed_at TEXT, applied_by TEXT, applied_at TEXT, appeal_explanation TEXT, audit_log_id TEXT, closed_at TEXT, created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')));
   `);
 
+  const BATCH_RUN = Symbol('d1BatchRun');
+
   function prepare(sql: string) {
     let args: unknown[] = [];
     const run = () => {
+      if (/^\s*SELECT\b/i.test(sql)) return { success: true, results: sqlite.prepare(sql).all(...(args as never[])), meta: { changes: 0 } };
       const before = Number((sqlite.prepare('SELECT total_changes() AS count').get() as { count?: number })?.count ?? 0);
       const result = sqlite.prepare(sql).run(...(args as never[]));
       const after = Number((sqlite.prepare('SELECT total_changes() AS count').get() as { count?: number })?.count ?? 0);
       return { success: true, meta: { changes: after - before, last_row_id: Number(result.lastInsertRowid) } };
     };
     const statement = {
+      [BATCH_RUN]: run,
       bind(...values: unknown[]) { args = values; return statement; },
       async first() { return sqlite.prepare(sql).get(...(args as never[])) ?? null; },
       async all() { return { results: sqlite.prepare(sql).all(...(args as never[])), success: true, meta: {} }; },
@@ -128,7 +132,7 @@ function createProductionReplica() {
       sqlite.exec('BEGIN');
       try {
         const results = statements.map((st) => {
-          const fn = runStatement.get(st);
+          const fn = runStatement.get(st) ?? (st as unknown as { [BATCH_RUN]?: () => unknown })[BATCH_RUN];
           if (!fn) throw new Error('Unknown statement in D1 batch');
           return fn();
         });
@@ -163,6 +167,7 @@ describe('Loyalty, Referrals, Inventory PO, Customer Events & Audit Cutover (202
     '20261029_09_dindin_mautic_shift_reconciliation_and_column_cutover.sql',
     '20261029_10_crm_campaigns_table_zones_and_audit_column_cutover.sql',
     '20261029_11_loyalty_referrals_inventory_po_customer_events_and_audit_cutover.sql',
+    '20261119_01_tenant_settings_kv.sql',
   ].map((file) => readFileSync(resolve(__dirname, `../../../db/migrations/${file}`), 'utf-8'));
 
   const down11 = readFileSync(
@@ -403,7 +408,7 @@ describe('Loyalty, Referrals, Inventory PO, Customer Events & Audit Cutover (202
     const cronJobsBody = (await cronJobsRes.json()) as { data: { jobs: Array<{ id: string }> } };
     expect(cronJobsBody.data.jobs).toHaveLength(5);
 
-    const reconRes = await reconcileShiftCash(
+    await expect(reconcileShiftCash(
       { AURA_DB: db as never },
       {
         shift_id: openedShift.shift!.id,
@@ -415,9 +420,8 @@ describe('Loyalty, Referrals, Inventory PO, Customer Events & Audit Cutover (202
         notes: 'Balanced shift',
       },
       'USR_owner01'
-    );
-    expect(reconRes.shift_id).toBe(openedShift.shift!.id);
-    expect(reconRes.variance_status).toBe('balanced');
+    )).rejects.toMatchObject({ status: 503, message: 'Cash reconciliation schema upgrade required before handover' });
+    expect(sqlite.prepare('SELECT id FROM shift_reconciliations WHERE shift_id = ?').get(openedShift.shift!.id)).toBeUndefined();
 
     // 11. Replica Schema Parity Cutover (20261030_02) + 3-Way 124-Table Column Parity & Zero-Error Canonical D1 Query Priority
     const migration30_02Up = readFileSync(
@@ -428,9 +432,153 @@ describe('Loyalty, Referrals, Inventory PO, Customer Events & Audit Cutover (202
       resolve(__dirname, '../../../db/migrations/20261030_02_replica_schema_parity_and_waste_log_cutover.down.sql'),
       'utf8'
     );
+    const migration1115_01Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261115_01_tenant_unique_constraints_and_indexes.sql'),
+      'utf8'
+    );
+    const migration1118_01Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261118_01_orders_loyalty_points_redeemed.sql'),
+      'utf8'
+    );
+    const migration1118_01Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261118_01_orders_loyalty_points_redeemed.down.sql'),
+      'utf8'
+    );
     sqlite.exec(migration30_02Up);
     sqlite.exec(migration30_02Down);
     sqlite.exec(migration30_02Up);
+    sqlite.exec(migration1115_01Up);
+    sqlite.exec(migration1118_01Up);
+    sqlite.exec(migration1118_01Down);
+    sqlite.exec(migration1118_01Up);
+
+    const migration1119_02Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261119_02_saas_commercial_v3.sql'),
+      'utf8'
+    );
+    const migration1119_02Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261119_02_saas_commercial_v3.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1119_02Up);
+    sqlite.exec(migration1119_02Down);
+    sqlite.exec(migration1119_02Up);
+
+    const migration1121_02Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261121_02_cash_payment_attribution.sql'),
+      'utf8'
+    );
+    const migration1121_02Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261121_02_cash_payment_attribution.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1121_02Up);
+    sqlite.exec(migration1121_02Down);
+    sqlite.exec(migration1121_02Up);
+
+    for (const migration of [
+      '20261121_01_refund_manual_transfer_ledger.sql',
+      '20261121_03_refund_atomicity_and_loyalty_work.sql',
+      '20261124_02_tenant_scoped_unique_keys.sql',
+    ]) {
+      sqlite.exec(readFileSync(resolve(__dirname, '../../../db/migrations', migration), 'utf8'));
+    }
+
+    const migration1124_01Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261124_01_orders_kds_prep_timestamps.sql'),
+      'utf8'
+    );
+    const migration1124_01Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261124_01_orders_kds_prep_timestamps.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1124_01Up);
+    sqlite.exec(migration1124_01Down);
+    sqlite.exec(migration1124_01Up);
+
+    const migration1124_03Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261124_03_leads_table.sql'),
+      'utf8'
+    );
+    const migration1124_03Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261124_03_leads_table.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1124_03Up);
+    sqlite.exec(migration1124_03Down);
+    sqlite.exec(migration1124_03Up);
+
+    const migration1124_04Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261124_04_refund_loyalty_work_retry_tracking.sql'),
+      'utf8'
+    );
+    const migration1124_04Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261124_04_refund_loyalty_work_retry_tracking.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1124_04Up);
+    sqlite.exec(migration1124_04Down);
+    sqlite.exec(migration1124_04Up);
+
+    const migration1124_05Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261124_05_orders_delivery_metadata.sql'),
+      'utf8'
+    );
+    const migration1124_05Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261124_05_orders_delivery_metadata.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1124_05Up);
+    sqlite.exec(migration1124_05Down);
+    sqlite.exec(migration1124_05Up);
+
+    const migration1125_01Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261125_01_unified_kds_shifts_inventory_saas_schema.sql'),
+      'utf8'
+    );
+    const migration1125_01Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261125_01_unified_kds_shifts_inventory_saas_schema.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1125_01Up);
+    sqlite.exec(migration1125_01Down);
+    sqlite.exec(migration1125_01Up);
+
+    const migration1127_01Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261127_01_reservations_customer_id_and_waitlist.sql'),
+      'utf8'
+    );
+    const migration1127_01Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261127_01_reservations_customer_id_and_waitlist.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1127_01Up);
+    sqlite.exec(migration1127_01Down);
+    sqlite.exec(migration1127_01Up);
+
+    const migration1128_02Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261128_02_inventory_guards_indexes_and_bom_cost_fix.sql'),
+      'utf8'
+    );
+    const migration1128_02Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261128_02_inventory_guards_indexes_and_bom_cost_fix.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1128_02Up);
+    sqlite.exec(migration1128_02Down);
+    sqlite.exec(migration1128_02Up);
+
+    const migration1202_03Up = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261202_03_favorites_and_review_helpful.sql'),
+      'utf8'
+    );
+    const migration1202_03Down = readFileSync(
+      resolve(__dirname, '../../../db/migrations/20261202_03_favorites_and_review_helpful.down.sql'),
+      'utf8'
+    );
+    sqlite.exec(migration1202_03Up);
+    sqlite.exec(migration1202_03Down);
+    sqlite.exec(migration1202_03Up);
 
     const canonicalSqlite = new DatabaseSync(':memory:');
     canonicalSqlite.exec(readFileSync(resolve(__dirname, '../../../schema.sql'), 'utf8'));
@@ -448,7 +596,7 @@ describe('Loyalty, Referrals, Inventory PO, Customer Events & Audit Cutover (202
     };
     const replicaSchema = getSchemaMap(sqlite);
     const canonicalSchema = getSchemaMap(canonicalSqlite);
-    expect(replicaSchema.tables).toHaveLength(124);
+    expect(replicaSchema.tables).toHaveLength(144);
     expect(replicaSchema.tables).toEqual(canonicalSchema.tables);
     expect(replicaSchema.map).toEqual(canonicalSchema.map);
 
@@ -560,29 +708,40 @@ describe('Loyalty, Referrals, Inventory PO, Customer Events & Audit Cutover (202
       env
     );
     expect(loyaltyAdminAccountsRes.status).toBe(200);
+    const calSecret = env.CAL_WEBHOOK_SECRET || 'test-cal-secret';
+    const calPayload = JSON.stringify({
+      triggerEvent: 'BOOKING_CREATED',
+      createdAt: '2026-10-30T10:00:00Z',
+      payload: {
+        uid: 'cal-replica-uid-1',
+        title: 'Replica Booking',
+        startTime: '2026-10-30T19:00:00Z',
+        endTime: '2026-10-30T20:00:00Z',
+        attendees: [{ name: 'Khach Replica', email: 'replica@auraspace.vn', timeZone: 'Asia/Ho_Chi_Minh' }],
+        organizer: { name: 'AURA SPACE', email: 'booking@auraspace.vn' },
+        location: 'Sa Dec',
+      },
+    });
+    const calHmacKey = await crypto.subtle.importKey(
+      'raw',
+      new TextEncoder().encode(calSecret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const calSigBuf = await crypto.subtle.sign('HMAC', calHmacKey, new TextEncoder().encode(calPayload));
+    const calSigHex = Array.from(new Uint8Array(calSigBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
     const calWebhookRes = await app.request(
       '/api/cal-booking-webhook',
       {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-cal-webhook-secret': env.CAL_WEBHOOK_SECRET || 'test-cal-secret',
+          'x-cal-signature-256': calSigHex,
         },
-        body: JSON.stringify({
-          triggerEvent: 'BOOKING_CREATED',
-          createdAt: '2026-10-30T10:00:00Z',
-          payload: {
-            uid: 'cal-replica-uid-1',
-            title: 'Replica Booking',
-            startTime: '2026-10-30T19:00:00Z',
-            endTime: '2026-10-30T20:00:00Z',
-            attendees: [{ name: 'Khach Replica', email: 'replica@auraspace.vn', timeZone: 'Asia/Ho_Chi_Minh' }],
-            organizer: { name: 'AURA SPACE', email: 'booking@auraspace.vn' },
-            location: 'Sa Dec',
-          },
-        }),
+        body: calPayload,
       },
-      { ...env, CAL_WEBHOOK_SECRET: env.CAL_WEBHOOK_SECRET || 'test-cal-secret' }
+      { ...env, CAL_WEBHOOK_SECRET: calSecret }
     );
     expect(calWebhookRes.status).toBe(200);
 

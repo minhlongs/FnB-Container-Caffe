@@ -28,20 +28,24 @@ const STAFF_TARGETS: Record<string, readonly string[]> = {
   pending: ['confirmed'],
   confirmed: ['preparing'],
   preparing: ['ready'],
-  ready: ['served'],
+  ready: ['served', 'delivering'],
+  delivering: ['delivered', 'failed'],
   served: ['completed'],
+  delivered: ['completed'],
 };
 
 /** Fulfilment moves a rider owns once the order has left the kitchen. */
 const RIDER_TARGETS: Record<string, readonly string[]> = {
-  ready: ['delivered'],
-  delivered: ['completed'],
+  ready: ['delivering', 'delivered'],
+  delivering: ['delivered', 'failed', 'cancelled'],
+  delivered: ['completed', 'failed', 'cancelled'],
 };
 
-/** Kitchen stations only move work forward through prep, never billing states. */
+/** Kitchen stations move work through prep and counter pickup, never billing completion. */
 const KITCHEN_TARGETS: Record<string, readonly string[]> = {
   confirmed: ['preparing'],
   preparing: ['ready'],
+  ready: ['served'],
 };
 
 /**
