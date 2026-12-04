@@ -74,7 +74,8 @@ testApp.use('/api/table-sessions/*', requireAuth(['owner', 'staff', 'manager']))
 testApp.route('/api/table-sessions', tableSessionsRouter);
 
 async function fetchHandler(db: D1Database, method: string, path: string, body?: unknown) {
-  const token = await generateJWT({ id: 'u1', email: 'a@b.c', name: 'A', role: 'owner' , authVersion: 1, authTime: Math.floor(Date.now() / 1000), sessionType: 'staff-web'}, TEST_JWT_SECRET, 28800);
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const token = await generateJWT({ id: 'u1', email: 'a@b.c', name: 'A', role: 'owner' , authVersion: 1, authTime: issuedAt, sessionType: 'staff-web'}, TEST_JWT_SECRET, 28800, issuedAt);
   const req = new Request(`https://test.aura${path}`, {
     method,
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
@@ -194,7 +195,7 @@ describe('table-sessions routes', () => {
   it('GET /api/table-sessions/:id/orders lists orders for the session', async () => {
     db = makeScriptedDB([
       { match: (s) => /^SELECT id(?:, table_id)? FROM table_sessions WHERE id =/.test(s), rows: [{ id: 'SES-1' }], firstRow: { id: 'SES-1' } },
-      { match: (s) => s.includes('SELECT * FROM orders WHERE table_id'), rows: [{ id: 'ORD-1', total: 120000 }, { id: 'ORD-2', total: 80000 }], firstRow: undefined },
+      { match: (s) => s.includes('FROM orders'), rows: [{ id: 'ORD-1', total: 120000 }, { id: 'ORD-2', total: 80000 }], firstRow: undefined },
     ]);
     const { status, json } = await fetchHandler(db, 'GET', '/api/table-sessions/SES-1/orders');
     expect(status).toBe(200);

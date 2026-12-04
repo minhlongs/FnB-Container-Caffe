@@ -75,63 +75,115 @@ export const DEFAULT_ORDERS: OrderData[] = [
 export const FILTER_TABS: FilterTab[] = [
   { key: 'all', tKey: 'orderMgmt.all' },
   { key: 'pending', tKey: 'orderMgmt.pending' },
+  { key: 'confirmed', tKey: 'orderMgmt.confirmed' },
   { key: 'preparing', tKey: 'orderMgmt.preparing' },
   { key: 'ready', tKey: 'orderMgmt.ready' },
+  { key: 'delivering', tKey: 'orderMgmt.delivering' },
   { key: 'served', tKey: 'orderMgmt.served' },
+  { key: 'delivered', tKey: 'orderMgmt.delivered' },
+  { key: 'completed', tKey: 'orderMgmt.completed' },
+  { key: 'cancelled', tKey: 'orderMgmt.cancelled' },
+  { key: 'failed', tKey: 'orderMgmt.failed' },
+  { key: 'expired', tKey: 'orderMgmt.expired' },
 ];
 
-/* ─── Status Badge Styles ────────────────────────────────────────────── */
+/* ─── Status Badge Styles (Design DNA — canonical palette) ────────── */
 
 export const STATUS_BADGE_CONFIG: Record<OrderStatus, StatusBadgeConfig> = {
   pending: {
-    bg: 'bg-[var(--aura-noir-void, #050D1A)]/40',
-    text: 'text-[var(--aura-chrome-light, #C9D6DF)]',
-    border: 'border-[var(--aura-chrome-light, #C9D6DF)]/20',
+    bg: 'bg-[var(--aura-tertiary,#efbd8a)]/15',
+    text: 'text-[var(--aura-tertiary,#efbd8a)]',
+    border: 'border-[var(--aura-tertiary,#efbd8a)]/40',
     tKey: 'orderMgmt.pending',
   },
+  confirmed: {
+    bg: 'bg-[var(--aura-primary,#b8c7e2)]/15',
+    text: 'text-[var(--aura-primary,#b8c7e2)]',
+    border: 'border-[var(--aura-primary,#b8c7e2)]/40',
+    tKey: 'orderMgmt.confirmed',
+  },
   preparing: {
-    bg: 'bg-[var(--aura-chrome-light, #C9D6DF)]/10',
-    text: 'text-[var(--aura-chrome-bright, #E8EEF3)]',
-    border: 'border-[var(--aura-chrome-bright, #E8EEF3)]/20',
+    bg: 'bg-[var(--aura-primary,#b8c7e2)]/15',
+    text: 'text-[var(--aura-primary,#b8c7e2)]',
+    border: 'border-[var(--aura-primary,#b8c7e2)]/40',
     tKey: 'orderMgmt.preparing',
   },
   ready: {
-    bg: 'bg-[var(--aura-primary, #c6c6c7)]/10',
-    text: 'text-[var(--aura-primary, #c6c6c7)]',
-    border: 'border-[var(--aura-primary, #c6c6c7)]/20',
+    bg: 'bg-[var(--aura-primary,#b8c7e2)]/15',
+    text: 'text-[var(--aura-primary,#b8c7e2)]',
+    border: 'border-[var(--aura-primary,#b8c7e2)]/40',
     tKey: 'orderMgmt.ready',
   },
+  delivering: {
+    bg: 'bg-[var(--aura-primary,#b8c7e2)]/15',
+    text: 'text-[var(--aura-primary,#b8c7e2)]',
+    border: 'border-[var(--aura-primary,#b8c7e2)]/40',
+    tKey: 'orderMgmt.delivering',
+  },
   served: {
-    bg: 'bg-white/5',
-    text: 'text-[var(--aura-text-secondary, #a0a8b0)]',
-    border: 'border-white/10',
+    bg: 'bg-[var(--aura-secondary,#c6c6c7)]/15',
+    text: 'text-[var(--aura-secondary,#c6c6c7)]',
+    border: 'border-[var(--aura-secondary,#c6c6c7)]/30',
     tKey: 'orderMgmt.served',
   },
+  delivered: {
+    bg: 'bg-[var(--aura-secondary,#c6c6c7)]/15',
+    text: 'text-[var(--aura-secondary,#c6c6c7)]',
+    border: 'border-[var(--aura-secondary,#c6c6c7)]/40',
+    tKey: 'orderMgmt.delivered',
+  },
+  completed: {
+    bg: 'bg-[var(--aura-secondary,#c6c6c7)]/20',
+    text: 'text-[var(--aura-secondary,#c6c6c7)]',
+    border: 'border-[var(--aura-secondary,#c6c6c7)]/30',
+    tKey: 'orderMgmt.completed',
+  },
   cancelled: {
-    bg: 'bg-[var(--aura-error, #FFB4AB)]/10',
-    text: 'text-[var(--aura-error, #FFB4AB)]',
-    border: 'border-[var(--aura-error, #FFB4AB)]/20',
+    bg: 'bg-[var(--aura-error,#ffb4ab)]/15',
+    text: 'text-[var(--aura-error,#ffb4ab)]',
+    border: 'border-[var(--aura-error,#ffb4ab)]/40',
     tKey: 'orderMgmt.cancelled',
+  },
+  failed: {
+    bg: 'bg-[var(--aura-error,#ffb4ab)]/15',
+    text: 'text-[var(--aura-error,#ffb4ab)]',
+    border: 'border-[var(--aura-error,#ffb4ab)]/40',
+    tKey: 'orderMgmt.failed',
+  },
+  expired: {
+    bg: 'bg-[var(--aura-outline-variant,#44474d)]/15',
+    text: 'text-[var(--aura-outline-variant,#44474d)]',
+    border: 'border-[var(--aura-outline-variant,#44474d)]/30',
+    tKey: 'orderMgmt.expired',
   },
 };
 
 export const STATUS_BAR_CLASSES: Record<OrderStatus, string> = {
-  pending: 'bg-[var(--aura-chrome-light, #C9D6DF)] shadow-[0_0_10px_rgba(201,214,223,0.5)]',
-  preparing: 'bg-[var(--aura-chrome-bright, #E8EEF3)] shadow-[0_0_10px_rgba(232,238,243,0.5)]',
-  ready: 'bg-[var(--aura-primary, #c6c6c7)] shadow-[0_0_10px_rgba(201,214,223,0.5)]',
-  served: 'bg-[var(--aura-text-secondary, #a0a8b0)] shadow-[0_0_10px_rgba(160,168,176,0.5)]',
-  cancelled: 'bg-[var(--aura-error, #FFB4AB)] shadow-[0_0_10px_rgba(255,180,171,0.5)]',
+  pending: 'bg-[var(--aura-tertiary,#efbd8a)] shadow-[0_0_10px_rgba(239,189,138,0.5)]',
+  confirmed: 'bg-[var(--aura-primary,#b8c7e2)] shadow-[0_0_10px_rgba(184,199,226,0.5)]',
+  preparing: 'bg-[var(--aura-primary,#b8c7e2)] shadow-[0_0_10px_rgba(184,199,226,0.5)]',
+  ready: 'bg-[var(--aura-primary,#b8c7e2)] shadow-[0_0_10px_rgba(184,199,226,0.5)]',
+  delivering: 'bg-[var(--aura-primary,#b8c7e2)] shadow-[0_0_10px_rgba(184,199,226,0.5)]',
+  served: 'bg-[var(--aura-secondary,#c6c6c7)] shadow-[0_0_10px_rgba(198,198,199,0.4)]',
+  delivered: 'bg-[var(--aura-secondary,#c6c6c7)] shadow-[0_0_10px_rgba(198,198,199,0.4)]',
+  completed: 'bg-[var(--aura-secondary,#c6c6c7)] shadow-[0_0_10px_rgba(198,198,199,0.4)]',
+  cancelled: 'bg-[var(--aura-error,#ffb4ab)] shadow-[0_0_10px_rgba(255,180,171,0.5)]',
+  failed: 'bg-[var(--aura-error,#ffb4ab)] shadow-[0_0_10px_rgba(255,180,171,0.5)]',
+  expired: 'bg-[var(--aura-outline-variant,#44474d)] shadow-[0_0_10px_rgba(68,71,77,0.4)]',
 };
 
 /* ─── Status Helpers ─────────────────────────────────────────────────── */
 
-/** Returns the action label for advancing an order to the next status. */
-export function getActionForStatus(status: OrderStatus): string {
+/** Returns the action label key for advancing an order to the next status. */
+export function getActionForStatus(status: OrderStatus, orderType?: string): string {
   switch (status) {
-    case 'pending': return 'Preparing';
-    case 'preparing': return 'Ready';
-    case 'ready': return 'Serve';
-    case 'served': return 'Completed';
-    default: return 'Completed';
+    case 'pending': return 'preparing';
+    case 'confirmed': return 'preparing';
+    case 'preparing': return 'ready';
+    case 'ready': return orderType === 'delivery' ? 'delivering' : 'serve';
+    case 'delivering': return 'deliver';
+    case 'served':
+    case 'delivered': return 'complete';
+    default: return 'completed';
   }
 }

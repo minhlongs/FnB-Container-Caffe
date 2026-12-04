@@ -19,6 +19,7 @@ import { generateId } from '../../tree/auth/helpers';
  * present a session bound to the same device and staff account it is renewing.
  */
 async function mobileSessionBearer(staffId = 'USR_1', deviceId = 'DEV_1'): Promise<string> {
+  const issuedAt = Math.floor(Date.now() / 1000);
   const token = await generateJWT({
     id: staffId,
     email: 'owner@auraspace.cafe',
@@ -26,10 +27,10 @@ async function mobileSessionBearer(staffId = 'USR_1', deviceId = 'DEV_1'): Promi
     role: 'owner',
     tenantId: 'cafe-a',
     authVersion: 1,
-    authTime: Math.floor(Date.now() / 1000),
+    authTime: issuedAt,
     sessionType: 'staff-mobile',
     deviceId,
-  } as Record<string, unknown>, TEST_JWT_SECRET, 28800);
+  } as Record<string, unknown>, TEST_JWT_SECRET, 28800, issuedAt);
   return `Bearer ${token}`;
 }
 
@@ -350,22 +351,28 @@ describe('staffTokenRefresh', () => {
   });
 
   it('returns 200 with new token for valid device', async () => {
-    const ctx: any = mockContext({
-      body: { device_token: 'tok_known' },
-      deviceByToken: deviceWithPin(''),
-      sessionBearer: await mobileSessionBearer(),
-    });
-    const res = await staffTokenRefresh(ctx);
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.success).toBe(true);
-    expect(body.token).toBeTruthy();
-    expect(typeof body.token).toBe('string');
-    // Staff sessions are capped at the absolute staff TTL, not the generic
-    // JWT expiry, so a device left unlocked cannot carry authority into the
-    // next shift.
-    expect(body.expires_in).toBe(28800);
-    expect((await verifyJWT(body.token, TEST_JWT_SECRET))?.tenantId).toBe('cafe-a');
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-21T12:00:00.000Z'));
+    try {
+      const ctx: any = mockContext({
+        body: { device_token: 'tok_known' },
+        deviceByToken: deviceWithPin(''),
+        sessionBearer: await mobileSessionBearer(),
+      });
+      const res = await staffTokenRefresh(ctx);
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      expect(body.success).toBe(true);
+      expect(body.token).toBeTruthy();
+      expect(typeof body.token).toBe('string');
+      // Staff sessions are capped at the absolute staff TTL, not the generic
+      // JWT expiry, so a device left unlocked cannot carry authority into the
+      // next shift.
+      expect(body.expires_in).toBe(28800);
+      expect((await verifyJWT(body.token, TEST_JWT_SECRET))?.tenantId).toBe('cafe-a');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('returns 429 when device_token is currently locked out', async () => {

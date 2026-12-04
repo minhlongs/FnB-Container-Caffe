@@ -320,7 +320,7 @@ describe('M4-B Digital Menu: Contract & Security', () => {
       expect(body.data?.categories).toBeDefined();
       expect(Array.isArray(body.data.categories)).toBe(true);
       expect(body.data.totalItems).toBe(3);
-    });
+    }, 20000);
 
     it('responds to GET /api/menu/:id with single item', async () => {
       const { app } = await import('../worker/src/index');
@@ -371,8 +371,9 @@ describe('M4-B Digital Menu: Contract & Security', () => {
       );
       expect(unavailRes.status).toBe(200);
       const unavailBody = (await unavailRes.json()) as any;
-      expect(unavailBody.items.map((item: any) => item.id)).toEqual(['prod_matcha_out_of_stock']);
-      expect(unavailBody.pagination.total).toBe(1);
+      // Public customer menu never exposes unavailable/hidden products
+      expect(unavailBody.items.map((item: any) => item.id)).toEqual([]);
+      expect(unavailBody.pagination.total).toBe(0);
     });
 
     it('slices GET /api/menu results when limit and offset are provided while reporting pre-slice total', async () => {

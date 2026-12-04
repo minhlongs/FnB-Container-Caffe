@@ -8,8 +8,18 @@
  * 4. Zero Catalog lookups: reads purely from frozen snapshot items.
  */
 
-import { canAccessOrder } from '../../customer/policies/order-ownership-policy';
-export { canAccessOrder };
+import {
+  canAccessOrder,
+  generateOrderToken,
+  hashOrderToken,
+  verifyGuestOrderToken,
+} from '../../customer/policies/order-ownership-policy';
+export {
+  canAccessOrder,
+  generateOrderToken,
+  hashOrderToken,
+  verifyGuestOrderToken,
+};
 
 export interface CustomerOrderItemPayload {
   id?: string;
@@ -104,6 +114,10 @@ export function projectCustomerOrderPayload(
     table = { id: tableId, name: tableName };
   }
 
+  const discountAmount = Number(order.discount_amount ?? order.discountAmount ?? order.discount ?? 0);
+  const totalAmount = Number(order.total_amount ?? order.total ?? order.totalAmount ?? 0);
+  const subtotal = Number(order.subtotal ?? (totalAmount + discountAmount));
+
   return {
     id: String(order.id || ''),
     orderNumber: String(order.order_number || order.orderNumber || order.id || ''),
@@ -114,10 +128,10 @@ export function projectCustomerOrderPayload(
     channel: String(order.order_type || order.channel || 'dine_in'),
     table,
     items,
-    subtotal: Number(order.subtotal ?? 0),
-    discountAmount: Number(order.discount_amount ?? order.discountAmount ?? 0),
+    subtotal,
+    discountAmount,
     taxAmount: Number(order.tax_amount ?? order.taxAmount ?? 0),
-    totalAmount: Number(order.total_amount ?? order.total ?? order.totalAmount ?? 0),
+    totalAmount,
     notes: typeof order.notes === 'string' ? order.notes : null,
     createdAt: String(order.created_at || order.createdAt || new Date().toISOString()),
     updatedAt: String(order.updated_at || order.updatedAt || order.created_at || new Date().toISOString()),
@@ -131,22 +145,37 @@ export async function publishOrderEvent(
   kv: { put: (k: string, v: string, opts?: { expirationTtl?: number }) => Promise<unknown> } | null | undefined,
   orderId: string,
   status: string,
-  options?: { previousStatus?: string; tenantId?: string; waitUntil?: (p: Promise<unknown>) => void }
+  options?: {
+    previousStatus?: string;
+    paymentStatus?: string;
+    tenantId?: string;
+    waitUntil?: (p: Promise<unknown>) => void;
+  }
 ): Promise<void> {
   if (!kv || !orderId) return;
   const now = new Date().toISOString();
+  const rawTenant = typeof options?.tenantId === 'string' ? options.tenantId.trim() : '';
+  const scopedTenant =
+    rawTenant && rawTenant !== 'default' && rawTenant !== '*' && rawTenant.toLowerCase() !== 'hq'
+      ? rawTenant
+      : '';
   const payload = JSON.stringify({
     orderId,
     status,
     previous_status: options?.previousStatus,
+    ...(options?.paymentStatus ? { paymentStatus: options.paymentStatus, payment_status: options.paymentStatus } : {}),
     ...(options?.tenantId ? { tenant_id: options.tenantId, tenantId: options.tenantId } : {}),
     timestamp: now,
   });
-  const promise = Promise.all([
+  const writes: Array<Promise<unknown>> = [
     kv.put(`order_event:${orderId}`, payload, { expirationTtl: 60 }),
-    kv.put('latest_order_ts', now),
-    kv.put('orders:latest_updated_at', now),
-  ]).catch(() => {});
+    kv.put(scopedTenant ? `latest_order_ts:${scopedTenant}` : 'latest_order_ts', now),
+    kv.put(scopedTenant ? `orders:latest_updated_at:${scopedTenant}` : 'orders:latest_updated_at', now),
+  ];
+  if (scopedTenant) {
+    writes.push(kv.put(`order_event:${scopedTenant}:${orderId}`, payload, { expirationTtl: 60 }));
+  }
+  const promise = Promise.all(writes).catch(() => {});
   if (options?.waitUntil) {
     options.waitUntil(promise);
   } else {

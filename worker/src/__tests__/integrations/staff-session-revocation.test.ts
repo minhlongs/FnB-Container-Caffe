@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { staffSessionFixture, STAFF_PASSWORD } from '../helpers/staff-session-fixture';
+import { staffSessionFixture, STAFF_HASH, STAFF_PASSWORD } from '../helpers/staff-session-fixture';
 import { staffMutationGuard } from '../../lib/staff-account-mutation';
 import { requireStaffAccount } from '../../lib/staff-session';
 import { paymentSqliteDB } from '../helpers/payment-sqlite-db';
@@ -59,11 +59,29 @@ describe('durable Staff revocation and scope', () => {
   });
   it('cannot enroll an account promoted after the management permission check', async () => {
     const manager = await f.token('manager');
-    const batch = f.db.batch.bind(f.db);
-    f.db.batch = async statements => {
+    let promoted = false;
+    const promoteStaff = () => {
+      if (promoted) return;
+      promoted = true;
       f.sqlite.prepare("UPDATE users SET role = 'owner', auth_version = auth_version + 1 WHERE id = 'staff'").run();
-      return batch(statements);
     };
+    const origPrepare = f.db.prepare.bind(f.db);
+    f.db.prepare = ((sql: string) => {
+      const stmt = origPrepare(sql);
+      if (sql.includes('INSERT INTO staff_devices')) {
+        const origBind = stmt.bind.bind(stmt);
+        stmt.bind = (...args: unknown[]) => {
+          const bound = origBind(...args);
+          const origRun = bound.run.bind(bound);
+          bound.run = async () => {
+            promoteStaff();
+            return origRun();
+          };
+          return bound;
+        };
+      }
+      return stmt;
+    }) as typeof f.db.prepare;
     const response = await f.request('/mobile/devices/register', manager, 'POST', {
       device_token: 'race-device', device_name: 'Local test', staff_id: 'staff', pin: '5678', role: 'staff',
     });
@@ -136,7 +154,7 @@ describe('durable Staff revocation and scope', () => {
   it('protects the last owner at SQL write time, including two competing demotions', async () => {
     const owner = await f.token('owner');
     expect((await f.request('/api/staff/owner', owner, 'PATCH', { isActive: false })).status).toBe(409);
-    f.sqlite.prepare("INSERT INTO users (id, name, role, tenant_id) VALUES ('owner-2', 'Second', 'owner', 'cafe-a')").run();
+    f.sqlite.prepare("INSERT INTO users (id, name, role, tenant_id, password_hash) VALUES ('owner-2', 'Second', 'owner', 'cafe-a', ?)").run(STAFF_HASH);
     const first = staffMutationGuard(await requireStaffAccount(f.db, 'owner'), true);
     const second = staffMutationGuard(await requireStaffAccount(f.db, 'owner-2'), true);
     const results = await f.db.batch([first, second].map(guard => f.db.prepare(

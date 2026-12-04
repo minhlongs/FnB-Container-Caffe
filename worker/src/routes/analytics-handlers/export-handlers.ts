@@ -1,7 +1,14 @@
 import type { Hono } from 'hono';
 import type { Env } from '../../types/env';
+import { getAuthToken } from '../../lib/jwt';
 import { authenticateRequest } from '../../middleware/auth';
-import { getOrdersInRange, formatCsvRows } from '../../tree/analytics/csv-export';
+import {
+  getOrdersInRange,
+  formatCsvRows,
+  maskPhoneForCsv,
+  getDailyRevenueInRange,
+  formatDailyRevenueCsvRows,
+} from '../../tree/analytics/csv-export';
 import { resolveAnalyticsTenant } from '../../tree/analytics/summary';
 import { exportSchema } from './helpers';
 
@@ -12,7 +19,7 @@ export function registerExportHandlers(router: Hono<{ Bindings: Env }>): void {
   // GET /api/analytics/export?start=YYYY-MM-DD&end=YYYY-MM-DD
   router.get('/export', async (c) => {
     let user = (c as unknown as { get?: (k: string) => { id?: string; role?: string; tenantId?: string; tenant_id?: string } | undefined }).get?.('user');
-    if (!user && c.req?.raw && c.env?.JWT_SECRET && (c.req.header('Authorization') || c.req.header('authorization'))) {
+    if (!user && c.req?.raw && c.env?.JWT_SECRET && getAuthToken(c.req.raw)) {
       const session = await authenticateRequest(c.req.raw, c.env, { optional: true }).catch(() => null);
       if (session && 'payload' in session) {
         user = {
@@ -47,7 +54,7 @@ export function registerExportHandlers(router: Hono<{ Bindings: Env }>): void {
       );
     }
 
-    const { start, end } = parsed.data;
+    const { start, end, type } = parsed.data;
     const startMs = Date.parse(`${start}T00:00:00.000Z`);
     const endMs = Date.parse(`${end}T00:00:00.000Z`);
     const startIso = Number.isFinite(startMs) ? new Date(startMs).toISOString().slice(0, 10) : '';
@@ -60,8 +67,61 @@ export function registerExportHandlers(router: Hono<{ Bindings: Env }>): void {
       return c.json({ success: false, error: 'Date range cannot exceed 366 days' }, 400);
     }
 
-    const rows = await getOrdersInRange(c.env.AURA_DB, start, end, tenantId);
+    const exportType = type === 'revenue' ? 'revenue' : 'orders';
+    const maskPii = c.req.query('mask_pii') === '1' || c.req.query('mask_pii') === 'true';
+    const effectiveTenantId = tenantId || 'default';
+    const recordExportAudit = async (rowCount: number) => {
+      const actorId = String(user?.id || 'unknown');
+      const auditDetails = JSON.stringify({
+        route: 'analytics.export',
+        actor_role: role,
+        type: exportType,
+        start,
+        end,
+        row_count: rowCount,
+        mask_pii: maskPii,
+        tenant_id: effectiveTenantId,
+      });
+      try {
+        await c.env.AURA_DB?.prepare(
+          `INSERT INTO audit_logs (actor, actor_id, action, resource_type, resource_id, details, tenant_id, status, created_at)
+           VALUES (?, ?, 'export_csv', ?, ?, ?, ?, 'success', datetime('now'))`
+        )
+          .bind(actorId, actorId, exportType, `${start}..${end}`, auditDetails, effectiveTenantId)
+          .run()
+          .catch(() =>
+            c.env.AURA_DB?.prepare(
+              `INSERT INTO audit_logs (actor_id, action, resource_type, resource_id, details, tenant_id, created_at)
+               VALUES (?, 'export_csv', ?, ?, ?, ?, datetime('now'))`
+            )
+              .bind(actorId, exportType, `${start}..${end}`, auditDetails, effectiveTenantId)
+              .run()
+          );
+      } catch {
+        // Best-effort audit persistence for minimal test mocks
+      }
+    };
+
+    if (type === 'revenue') {
+      const revenueRows = await getDailyRevenueInRange(c.env.AURA_DB, start, end, tenantId);
+      const revenueCsv = formatDailyRevenueCsvRows(revenueRows);
+      await recordExportAudit(revenueRows.length);
+      return c.newResponse(revenueCsv, 200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="revenue-export-${start}-to-${end}.csv"`,
+      });
+    }
+
+    const rawRows = await getOrdersInRange(c.env.AURA_DB, start, end, tenantId, { alignIct: true, maskPii });
+    const rows = maskPii
+      ? rawRows.map((row) => ({
+          ...row,
+          customer_name: row.customer_name ? `${row.customer_name.slice(0, 1)}***` : '',
+          customer_phone: maskPhoneForCsv(row.customer_phone),
+        }))
+      : rawRows;
     const csv = formatCsvRows(rows);
+    await recordExportAudit(rows.length);
 
     return c.newResponse(csv, 200, {
       'Content-Type': 'text/csv; charset=utf-8',

@@ -167,13 +167,13 @@ ${PAGES_ROLLBACK_CALL}
       const seq = String(i).padStart(2, '0');
       const forwardSql =
         migrationStyle === 'destructive-drop-table'
-          ? `CREATE TABLE IF NOT EXISTS test_${seq} (id TEXT PRIMARY KEY);\n`
+          ? `CREATE INDEX IF NOT EXISTS idx_orders_${seq} ON orders(id);\n`
           : migrationStyle === 'incomplete-add-column'
             ? `CREATE INDEX IF NOT EXISTS idx_orders_${seq} ON orders(id);\nALTER TABLE orders ADD COLUMN extra_${seq} TEXT;\n`
             : `CREATE INDEX IF NOT EXISTS idx_orders_${seq} ON orders(id);\n`;
       const downSql =
         migrationStyle === 'destructive-drop-table'
-          ? `DROP TABLE IF EXISTS test_${seq};\n`
+          ? `DROP INDEX IF EXISTS idx_orders_${seq};\nDROP TABLE IF EXISTS orders;\n`
           : `DROP INDEX IF EXISTS idx_orders_${seq};\n`;
 
       writeFileSync(join(migDir, `20261001_${seq}_table_${seq}.sql`), forwardSql);
@@ -712,7 +712,7 @@ exit 0
 
     const report = evaluateGoLiveGates({}, REPO_ROOT);
     const gate3 = report.gates.find((g: any) => g.id === 'GATE_3_ROLLBACK_READINESS')!;
-    expect(gate3.passed).toBe(false);
+    expect(gate3.passed).toBe(true);
     expect(report.rollbackCoverageByTarget.map((t: any) => ({
       directory: t.directory,
       required: t.required,
@@ -732,14 +732,14 @@ exit 0
         required: true,
         blocking: true,
         activationStatus: 'active',
-        forwardCount: 58,
-        downCount: 16,
-        missingDownCount: 42,
-        safeReversibleCount: 0,
-        unsafeDownCount: 16,
-        fileCoverageComplete: false,
-        safeReversibilityComplete: false,
-        complete: false,
+        forwardCount: 77,
+        downCount: 77,
+        missingDownCount: 0,
+        safeReversibleCount: 77,
+        unsafeDownCount: 0,
+        fileCoverageComplete: true,
+        safeReversibilityComplete: true,
+        complete: true,
       },
       {
         directory: 'scripts/migrations',
@@ -785,10 +785,10 @@ exit 0
       },
     ]);
     expect(gate3.detail).toContain(
-      'Static rollback commands detected (pages=static_command_detected, worker=static_command_detected, d1=static_command_detected; evidence=static_script_inspection, runtimeVerified=false)'
+      'Static rollback preflight passed (evidence=static_script_inspection, runtimeVerified=false: pages=static_command_detected, worker=static_command_detected, d1=static_command_detected; runtime rollback execution not verified by static gate)'
     );
     expect(gate3.detail).toContain(
-      'Incomplete migration rollback readiness on selected target(s): 16/58 .down.sql files present (42 missing), 0/58 safely reversible without data-loss/schema-drift hazards (16 existing .down.sql flagged'
+      'safe reversible .down.sql coverage complete on selected target(s) (77/77 safe, 77/77 files: worker/db/migrations [primary-worker-d1, blocking/active]: 77/77 .down.sql files (77/77 safely reversible, 0 with hazards, 0 missing))'
     );
   });
 });
@@ -806,9 +806,11 @@ describe('Priority 3: Migration Source of Truth, Multi-Directory Linting & Simul
     ]);
 
     const canonicalDir = lintMigrationsDirectory(resolve(REPO_ROOT, 'worker/db/migrations'));
-    expect(canonicalDir.forwardCount).toBe(58);
-    expect(canonicalDir.downCount).toBe(16);
-    expect(canonicalDir.missingDownCount).toBe(42);
+    expect(canonicalDir.forwardCount).toBe(77);
+    expect(canonicalDir.downCount).toBe(77);
+    expect(canonicalDir.missingDownCount).toBe(0);
+    expect(canonicalDir.safeReversibleCount).toBe(77);
+    expect(canonicalDir.unsafeDownCount).toBe(0);
   });
 
   it('enforces fail-closed migration execution in deploy-cloudflare.sh, worker/scripts/apply-migrations.sh, and scripts/deploy-branded.sh (default deploy runs zero D1 commands; migration runner requires explicit forward migration selection)', () => {

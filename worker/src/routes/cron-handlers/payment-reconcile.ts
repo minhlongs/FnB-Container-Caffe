@@ -1,6 +1,8 @@
 import type { D1Database, KVNamespace } from '@cloudflare/workers-types';
+import type { Env } from '../../types/env';
 import { createLogger } from '../../middleware/logger';
 import { resolvePilotStore } from '../../middleware/tenant';
+import { resolvePayosReconcileCredentials } from '../../lib/merchant-payment';
 import {
   claimReconcileJob,
   reconcilePayOSPayment,
@@ -82,8 +84,22 @@ export async function runPaymentReconciliation(
   const apiKey = String(env.PAYOS_API_KEY ?? '');
   const checksumKey = String(env.PAYOS_CHECKSUM_KEY ?? '');
 
-  if (!db || !clientId || !apiKey || !checksumKey) {
+  const hasGlobalPayos = Boolean(clientId && apiKey && checksumKey);
+  if (!db) {
     return { processed: 0, outcomes: {} };
+  }
+  if (!hasGlobalPayos) {
+    const anyTenantPayos = await db
+      .prepare(
+        `SELECT tenant_id FROM tenant_payment_configs
+         WHERE provider = 'payos' AND COALESCE(is_active, 1) = 1 AND payos_checksum_key_enc IS NOT NULL
+         LIMIT 1`
+      )
+      .first<{ tenant_id: string }>()
+      .catch(() => null);
+    if (!anyTenantPayos) {
+      return { processed: 0, outcomes: {} };
+    }
   }
 
   const startWallMs = Date.now();
@@ -106,7 +122,7 @@ export async function runPaymentReconciliation(
   let rows: CandidateRow[] = [];
   try {
     const queryResult = await db.prepare(
-      `SELECT p.id AS payment_id, p.status, p.created_at,
+      `SELECT p.id AS payment_id, p.status, p.refund_status, p.created_at,
               o.status AS order_status,
               o.payment_status AS order_payment_status,
               o.tenant_id AS order_tenant_id,
@@ -116,8 +132,8 @@ export async function runPaymentReconciliation(
        LEFT JOIN payment_reconciliation_jobs j ON j.payment_id = p.id
        WHERE p.method = 'payos'
          AND p.status IN ('pending', 'completed')
-         AND COALESCE(p.refund_status, '') != 'completed'
-         AND o.payment_status NOT IN ('paid', 'refunded')
+         AND LOWER(COALESCE(p.refund_status, '')) NOT IN ('completed', 'partial')
+         AND LOWER(COALESCE(o.payment_status, '')) NOT IN ('paid', 'completed', 'partially_refunded', 'refunded')
          AND NOT (p.status = 'completed' AND LOWER(COALESCE(o.status, '')) IN ('cancelled', 'canceled', 'rejected', 'failed', 'expired', 'refunded'))
          AND (j.last_outcome IS NULL OR j.last_outcome NOT IN ('settled', 'already_settled', 'requires_review'))
          AND (j.next_attempt_at IS NULL OR CAST(j.next_attempt_at AS INTEGER) <= CAST(? AS INTEGER))
@@ -133,46 +149,25 @@ export async function runPaymentReconciliation(
         `SELECT p.id AS payment_id, p.status, p.created_at,
                 o.status AS order_status,
                 o.payment_status AS order_payment_status,
+                o.tenant_id AS order_tenant_id,
                 j.attempts, j.last_checked_at
          FROM payments p
          JOIN orders o ON o.id = p.order_id
          LEFT JOIN payment_reconciliation_jobs j ON j.payment_id = p.id
          WHERE p.method = 'payos'
            AND p.status IN ('pending', 'completed')
-           AND COALESCE(p.refund_status, '') != 'completed'
-           AND o.payment_status NOT IN ('paid', 'refunded')
+           AND LOWER(COALESCE(o.payment_status, '')) NOT IN ('paid', 'completed', 'partially_refunded', 'refunded')
            AND NOT (p.status = 'completed' AND LOWER(COALESCE(o.status, '')) IN ('cancelled', 'canceled', 'rejected', 'failed', 'expired', 'refunded'))
            AND (j.last_outcome IS NULL OR j.last_outcome NOT IN ('settled', 'already_settled', 'requires_review'))
            AND (j.next_attempt_at IS NULL OR CAST(j.next_attempt_at AS INTEGER) <= CAST(? AS INTEGER))
            AND (j.lease_until IS NULL OR CAST(j.lease_until AS INTEGER) < CAST(? AS INTEGER))
+           AND (? = '*' OR COALESCE(NULLIF(TRIM(o.tenant_id), ''), 'default') = ?)
          ORDER BY COALESCE(j.attempts, 0) ASC, CAST(COALESCE(j.last_checked_at, '0') AS INTEGER) ASC, p.created_at ASC
          LIMIT 25`
-      ).bind(nowStr, nowStr).all<CandidateRow>();
+      ).bind(nowStr, nowStr, activeTenant, activeTenant).all<CandidateRow>();
       rows = queryResult.results ?? [];
     } catch {
       try {
-        const queryResult = await db.prepare(
-          `SELECT p.id AS payment_id, p.status, p.created_at,
-                  o.status AS order_status,
-                  o.payment_status AS order_payment_status,
-                  o.tenant_id AS order_tenant_id,
-                  j.attempts, j.last_checked_at
-           FROM payments p
-           JOIN orders o ON o.id = p.order_id
-           LEFT JOIN payment_reconciliation_jobs j ON j.payment_id = p.id
-           WHERE p.method = 'payos'
-             AND p.status IN ('pending', 'completed')
-             AND o.payment_status NOT IN ('paid', 'refunded')
-             AND NOT (p.status = 'completed' AND LOWER(COALESCE(o.status, '')) IN ('cancelled', 'canceled', 'rejected', 'failed', 'expired', 'refunded'))
-             AND (j.last_outcome IS NULL OR j.last_outcome NOT IN ('settled', 'already_settled', 'requires_review'))
-             AND (j.next_attempt_at IS NULL OR CAST(j.next_attempt_at AS INTEGER) <= CAST(? AS INTEGER))
-             AND (j.lease_until IS NULL OR CAST(j.lease_until AS INTEGER) < CAST(? AS INTEGER))
-             AND (? = '*' OR COALESCE(NULLIF(TRIM(o.tenant_id), ''), 'default') = ?)
-           ORDER BY COALESCE(j.attempts, 0) ASC, CAST(COALESCE(j.last_checked_at, '0') AS INTEGER) ASC, p.created_at ASC
-           LIMIT 25`
-        ).bind(nowStr, nowStr, activeTenant, activeTenant).all<CandidateRow>();
-        rows = queryResult.results ?? [];
-      } catch {
         const queryResult = await db.prepare(
           `SELECT p.id AS payment_id, p.status, p.created_at,
                   o.status AS order_status,
@@ -183,13 +178,16 @@ export async function runPaymentReconciliation(
            JOIN orders o ON o.id = p.order_id
            WHERE p.method = 'payos'
              AND p.status IN ('pending', 'completed')
-             AND o.payment_status NOT IN ('paid', 'refunded')
+             AND LOWER(COALESCE(o.payment_status, '')) NOT IN ('paid', 'completed', 'partially_refunded', 'refunded')
              AND NOT (p.status = 'completed' AND LOWER(COALESCE(o.status, '')) IN ('cancelled', 'canceled', 'rejected', 'failed', 'expired', 'refunded'))
              AND (? = '*' OR COALESCE(NULLIF(TRIM(o.tenant_id), ''), 'default') = ?)
            ORDER BY p.created_at ASC
            LIMIT 25`
-        ).bind(activeTenant, activeTenant).all<CandidateRow>().catch(async () =>
-          db.prepare(
+        ).bind(activeTenant, activeTenant).all<CandidateRow>();
+        rows = queryResult.results ?? [];
+      } catch {
+        if (activeTenant === 'default' || activeTenant === '*') {
+          const queryResult = await db.prepare(
             `SELECT p.id AS payment_id, p.status, p.created_at,
                     o.status AS order_status,
                     o.payment_status AS order_payment_status,
@@ -198,23 +196,31 @@ export async function runPaymentReconciliation(
              JOIN orders o ON o.id = p.order_id
              WHERE p.method = 'payos'
                AND p.status IN ('pending', 'completed')
-               AND o.payment_status NOT IN ('paid', 'refunded')
+               AND LOWER(COALESCE(o.payment_status, '')) NOT IN ('paid', 'completed', 'partially_refunded', 'refunded')
                AND NOT (p.status = 'completed' AND LOWER(COALESCE(o.status, '')) IN ('cancelled', 'canceled', 'rejected', 'failed', 'expired', 'refunded'))
              ORDER BY p.created_at ASC
              LIMIT 25`
-          ).all<CandidateRow>()
-        );
-        rows = queryResult.results ?? [];
+          ).all<CandidateRow>().catch(() => ({ results: [] as CandidateRow[] }));
+          rows = queryResult.results ?? [];
+        } else {
+          rows = [];
+        }
       }
     }
   }
 
+  const SETTLED_ORDER_PAYMENT_STATUSES = new Set(['paid', 'completed', 'partially_refunded', 'refunded']);
   rows = rows.filter((r) => {
     const ordStatus = typeof r.order_status === 'string' ? r.order_status.trim().toLowerCase() : '';
+    const ordPayStatus = typeof r.order_payment_status === 'string' ? r.order_payment_status.trim().toLowerCase() : '';
     if (r.status === 'completed' && TERMINAL_ORDER_STATUSES.has(ordStatus)) {
       return false;
     }
-    if (typeof r.refund_status === 'string' && r.refund_status.trim().toLowerCase() === 'completed') {
+    if (SETTLED_ORDER_PAYMENT_STATUSES.has(ordPayStatus)) {
+      return false;
+    }
+    const refStatus = typeof r.refund_status === 'string' ? r.refund_status.trim().toLowerCase() : '';
+    if (refStatus === 'completed' || refStatus === 'partial') {
       return false;
     }
     if (activeTenant !== '*') {
@@ -230,7 +236,8 @@ export async function runPaymentReconciliation(
   const eligible: CandidateRow[] = [];
   for (const row of rows) {
     if (eligible.length >= MAX_CANDIDATES) break;
-    if (row.status === 'completed' && row.order_payment_status !== 'paid') {
+    const ordPayStatus = typeof row.order_payment_status === 'string' ? row.order_payment_status.trim().toLowerCase() : '';
+    if (row.status === 'completed' && !SETTLED_ORDER_PAYMENT_STATUSES.has(ordPayStatus)) {
       eligible.push(row);
       continue;
     }
@@ -268,14 +275,25 @@ export async function runPaymentReconciliation(
               ? rawCandidateTenant
               : 'default'
             : activeTenant;
+        const creds = await resolvePayosReconcileCredentials(db, env as unknown as Env, candidateTenant);
+        if (!creds) {
+          const jobRow = await db.prepare('SELECT attempts FROM payment_reconciliation_jobs WHERE payment_id = ?')
+            .bind(candidate.payment_id).first<{ attempts: number }>().catch(() => null);
+          const attempts = Number(jobRow?.attempts ?? (candidate.attempts ?? 0) + 1);
+          const nextMs = computeNextAttemptAtMs('provider_error', attempts, currentNowMs);
+          await releaseReconcileJob(db, candidate.payment_id, leaseOwner, 'provider_error', nextMs, currentNowMs);
+          outcomes[candidate.payment_id] = 'provider_error';
+          continue;
+        }
         const res = await reconcilePayOSPayment({
           db,
           kv,
+          env,
           paymentId: candidate.payment_id,
           tenantId: candidateTenant,
-          clientId,
-          apiKey,
-          checksumKey,
+          clientId: creds.clientId,
+          apiKey: creds.apiKey,
+          checksumKey: creds.checksumKey,
           source: 'cron',
         });
         const jobRow = await db.prepare('SELECT attempts FROM payment_reconciliation_jobs WHERE payment_id = ?')
