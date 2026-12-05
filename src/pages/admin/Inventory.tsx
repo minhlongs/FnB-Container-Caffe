@@ -34,10 +34,10 @@ export default function InventoryPage() {
   const tenantScope = useAuthStore((s) => s.user?.tenantId) || 'default';
   const sessionVersion = useAuthStore((s) => s.sessionVersion);
   const [activeTab, setActiveTab] = useState<InventoryTab>('overview');
-  const [selectedIngredient, setSelectedIngredient] = useState<IngredientItem | null>(null);
+  const [selectedIngredientId, setSelectedIngredientId] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
 
-  const ingredientsQ = useQuery<{ success: boolean; data: IngredientItem[] }>({
+  const ingredientsQ = useQuery<{ success: boolean; data: IngredientItem[]; summary?: InventoryStats }>({
     queryKey: ['admin-inventory-ingredients', tenantScope, sessionVersion],
     queryFn: () => apiFetch('/api/inventory/ingredients?limit=100'),
   });
@@ -62,12 +62,19 @@ export default function InventoryPage() {
   });
 
   const ingredients = useMemo(() => ingredientsQ.data?.data || [], [ingredientsQ.data]);
+  const selectedIngredient = useMemo(
+    () => ingredients.find((i) => i.id === selectedIngredientId) ?? null,
+    [ingredients, selectedIngredientId],
+  );
   const movements = useMemo(() => movementsQ.data?.data || [], [movementsQ.data]);
   const suppliers = useMemo(() => suppliersQ.data?.data || [], [suppliersQ.data]);
   const purchaseOrders = useMemo(() => purchaseOrdersQ.data?.data || [], [purchaseOrdersQ.data]);
   const forecastItems = useMemo(() => forecastQ.data?.data || [], [forecastQ.data]);
 
   const stats: InventoryStats = useMemo(() => {
+    if (ingredientsQ.data?.summary) {
+      return ingredientsQ.data.summary;
+    }
     let low = 0;
     let out = 0;
     let val = 0;
@@ -77,31 +84,38 @@ export default function InventoryPage() {
       val += (it.current_stock || 0) * (it.cost_per_unit || 0);
     }
     return { totalItems: ingredients.length, lowStockCount: low, outOfStockCount: out, totalValue: val };
-  }, [ingredients]);
+  }, [ingredients, ingredientsQ.data?.summary]);
 
   const handleSubmitMovement = async (payload: {
     ingredientId: string;
     type: 'in' | 'out' | 'adjustment' | 'adjust' | 'waste';
     quantity: number;
+    expectedStock?: number;
+    expectedUpdatedAt?: string;
     notes?: string;
   }) => {
     const normalizedType = payload.type === 'adjust' ? 'adjustment' : payload.type;
-    const res = await apiFetch<{ success?: boolean; ok?: boolean; error?: string }>('/api/inventory/movements', {
-      method: 'POST',
-      body: JSON.stringify({
-        ...payload,
-        type: normalizedType,
-        movementType: normalizedType,
-      }),
-    });
-    if (res && (res.success === false || res.ok === false)) {
-      throw new Error(res.error || 'Failed to record stock movement');
+    try {
+      const res = await apiFetch<{ success?: boolean; ok?: boolean; error?: string }>('/api/inventory/movements', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...payload,
+          type: normalizedType,
+          movementType: normalizedType,
+        }),
+      });
+      if (res && (res.success === false || res.ok === false)) {
+        throw new Error(res.error || 'Failed to record stock movement');
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['admin-inventory-ingredients', tenantScope] }),
+        queryClient.invalidateQueries({ queryKey: ['admin-inventory-movements', tenantScope] }),
+        queryClient.invalidateQueries({ queryKey: ['admin-inventory-forecast', tenantScope] }),
+      ]);
+    } catch (err) {
+      void queryClient.invalidateQueries({ queryKey: ['admin-inventory-ingredients', tenantScope] });
+      throw err;
     }
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ['admin-inventory-ingredients', tenantScope] }),
-      queryClient.invalidateQueries({ queryKey: ['admin-inventory-movements', tenantScope] }),
-      queryClient.invalidateQueries({ queryKey: ['admin-inventory-forecast', tenantScope] }),
-    ]);
   };
 
   return (
@@ -118,6 +132,60 @@ export default function InventoryPage() {
             </p>
           </div>
 
+          {ingredientsQ.isError && (
+            <div role="alert" className="rounded-xl border border-[var(--aura-error,#ffb4ab)]/30 bg-[var(--aura-error,#ffb4ab)]/10 px-4 py-3 text-xs text-[var(--aura-error,#ffb4ab)] flex items-center justify-between gap-3">
+              <span>
+                {ingredientsQ.error instanceof Error && ingredientsQ.error.message
+                  ? `Không thể tải danh sách nguyên liệu: ${ingredientsQ.error.message}`
+                  : 'Không thể tải dữ liệu kho hàng. Vui lòng thử lại.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => void ingredientsQ.refetch()}
+                className="shrink-0 rounded-lg border border-[var(--aura-error,#ffb4ab)]/40 px-3 py-1 font-semibold text-[var(--aura-error,#ffb4ab)] hover:bg-[var(--aura-error,#ffb4ab)]/20"
+              >
+                Thử lại
+              </button>
+            </div>
+          )}
+          {activeTab === 'movements' && movementsQ.isError && (
+            <div role="alert" className="rounded-xl border border-[var(--aura-error,#ffb4ab)]/30 bg-[var(--aura-error,#ffb4ab)]/10 px-4 py-3 text-xs text-[var(--aura-error,#ffb4ab)] flex items-center justify-between gap-3">
+              <span>
+                {movementsQ.error instanceof Error && movementsQ.error.message
+                  ? `Không thể tải lịch sử biến động kho: ${movementsQ.error.message}`
+                  : 'Không thể tải lịch sử biến động kho. Vui lòng thử lại.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => void movementsQ.refetch()}
+                className="shrink-0 rounded-lg border border-[var(--aura-error,#ffb4ab)]/40 px-3 py-1 font-semibold text-[var(--aura-error,#ffb4ab)] hover:bg-[var(--aura-error,#ffb4ab)]/20"
+              >
+                Thử lại
+              </button>
+            </div>
+          )}
+          {activeTab === 'suppliers' && (suppliersQ.isError || purchaseOrdersQ.isError) && (
+            <div role="alert" className="rounded-xl border border-[var(--aura-error,#ffb4ab)]/30 bg-[var(--aura-error,#ffb4ab)]/10 px-4 py-3 text-xs text-[var(--aura-error,#ffb4ab)] flex items-center justify-between gap-3">
+              <span>
+                {suppliersQ.error instanceof Error && suppliersQ.error.message
+                  ? `Không thể tải nhà cung cấp: ${suppliersQ.error.message}`
+                  : purchaseOrdersQ.error instanceof Error && purchaseOrdersQ.error.message
+                    ? `Không thể tải đơn đặt mua hàng: ${purchaseOrdersQ.error.message}`
+                    : 'Không thể tải dữ liệu nhà cung cấp hoặc đơn mua hàng. Vui lòng thử lại.'}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (suppliersQ.isError) void suppliersQ.refetch();
+                  if (purchaseOrdersQ.isError) void purchaseOrdersQ.refetch();
+                }}
+                className="shrink-0 rounded-lg border border-[var(--aura-error,#ffb4ab)]/40 px-3 py-1 font-semibold text-[var(--aura-error,#ffb4ab)] hover:bg-[var(--aura-error,#ffb4ab)]/20"
+              >
+                Thử lại
+              </button>
+            </div>
+          )}
+
           <InventoryStatsCards stats={stats} loading={ingredientsQ.isLoading} />
 
           <div className="flex items-center gap-2 border-b border-[var(--glass-border)] pb-2 overflow-x-auto">
@@ -131,7 +199,7 @@ export default function InventoryPage() {
                   onClick={() => setActiveTab(tab.id)}
                   className={`flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-semibold transition-all shrink-0 ${
                     isActive
-                      ? 'bg-[var(--aura-chrome-light,#c9d6df)] text-[var(--md-sys-color-on-primary)] shadow-sm'
+                      ? 'bg-[var(--aura-primary,#b8c7e2)] text-[var(--aura-on-primary,#223146)] shadow-sm'
                       : 'bg-white/5 text-[var(--aura-text-muted)] hover:bg-white/10 hover:text-[var(--aura-text-primary)]'
                   }`}
                 >
@@ -146,7 +214,7 @@ export default function InventoryPage() {
             <InventoryIngredientsTab
               ingredients={ingredients}
               loading={ingredientsQ.isLoading}
-              onOpenMovement={(item) => { setSelectedIngredient(item); setIsModalOpen(true); }}
+              onOpenMovement={(item) => { setSelectedIngredientId(item.id); setIsModalOpen(true); }}
             />
           )}
           {activeTab === 'movements' && (
@@ -160,7 +228,17 @@ export default function InventoryPage() {
             />
           )}
           {activeTab === 'forecasting' && (
-            <InventoryForecastTab forecastItems={forecastItems} loading={forecastQ.isLoading} />
+            <InventoryForecastTab
+              forecastItems={forecastItems}
+              loading={forecastQ.isLoading}
+              isError={forecastQ.isError}
+              errorMessage={
+                forecastQ.error instanceof Error && forecastQ.error.message
+                  ? `Không thể tải dự báo tiêu hao: ${forecastQ.error.message}`
+                  : undefined
+              }
+              onRetry={() => void forecastQ.refetch()}
+            />
           )}
         </div>
       </div>

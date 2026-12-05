@@ -102,16 +102,22 @@ describe('Phase 46 Slice AS3 — Purchasing & Receiving, BOM Depletion, Cash Rec
                 });
                 return { meta: { changes: 1 } };
               }
-              if (sql.includes('UPDATE purchase_order_items SET received_quantity = ?')) {
+              if (sql.includes('UPDATE purchase_order_items SET received_quantity = COALESCE(received_quantity, 0) + ?')) {
                 if (simulateConcurrentOverReceive) {
                   return { meta: { changes: 0 } };
                 }
+                const incoming = Number(args[0] ?? 0);
                 const item = purchaseOrderItems.find((i) => i.id === args[1]);
-                const incoming = Number(args[2] ?? 0);
                 if (!item || Number(item.received_quantity || 0) + incoming > Number(item.quantity)) {
                   return { meta: { changes: 0 } };
                 }
-                item.received_quantity = args[0];
+                item.received_quantity = Number(item.received_quantity || 0) + incoming;
+                return { meta: { changes: 1 } };
+              }
+              if (sql.includes('UPDATE purchase_order_items SET received_quantity = MAX(0, COALESCE(received_quantity, 0) - ?)')) {
+                const applied = Number(args[0] ?? 0);
+                const item = purchaseOrderItems.find((i) => i.id === args[1]);
+                if (item) item.received_quantity = Math.max(0, Number(item.received_quantity || 0) - applied);
                 return { meta: { changes: 1 } };
               }
               if (sql.includes('UPDATE ingredients SET current_stock = current_stock + ?')) {
@@ -423,10 +429,15 @@ describe('Phase 46 Slice AS3 — Purchasing & Receiving, BOM Depletion, Cash Rec
                   return {
                     clock_in: '2026-11-03T08:00:00.000Z',
                     clock_out: '2026-11-03T16:00:00.000Z',
+                    staff_id: 'staff_1',
+                    opening_cash: 200000,
                     tenant_id: 'tenant_b',
                   };
                 }
                 return null;
+              }
+              if (sql.includes('FROM users WHERE id = ?')) {
+                return { tenant_id: 'tenant_b', role: 'staff', is_active: 1 };
               }
               if (sql.includes('FROM shift_reconciliations WHERE shift_id = ?')) {
                 const shiftId = args[0];
@@ -453,7 +464,12 @@ describe('Phase 46 Slice AS3 — Purchasing & Receiving, BOM Depletion, Cash Rec
               }
               return null;
             },
-            all: async () => ({ results: [] }),
+            all: async () => {
+              if (sql.includes('FROM payments') && sql.includes('tenant_id')) {
+                throw new Error('no such column: payments.tenant_id');
+              }
+              return { results: [] };
+            },
             run: async () => {
               if (sql.includes('INSERT INTO shift_reconciliations')) {
                 reconciliations.push({
@@ -466,7 +482,8 @@ describe('Phase 46 Slice AS3 — Purchasing & Receiving, BOM Depletion, Cash Rec
             },
           }),
         }),
-        batch: async () => [],
+        batch: async (stmts: Array<{ run?: () => Promise<unknown> }>) =>
+          Promise.all(stmts.map((s) => (typeof s?.run === 'function' ? s.run() : Promise.resolve({ meta: { changes: 1 } })))),
       };
 
       // 1. Negative opening_float is rejected
@@ -569,6 +586,7 @@ describe('Phase 46 Slice AS3 — Purchasing & Receiving, BOM Depletion, Cash Rec
         ['waiter-1', 'waiter'],
         ['staff-1', 'staff'],
       ] as const) {
+        const issuedAt = Math.floor(Date.now() / 1000);
         const token = await generateJWT(
           {
             id,
@@ -576,11 +594,12 @@ describe('Phase 46 Slice AS3 — Purchasing & Receiving, BOM Depletion, Cash Rec
             role,
             tenantId: 'default',
             authVersion: 1,
-            authTime: Math.floor(Date.now() / 1000),
+            authTime: issuedAt,
             sessionType: 'staff-web',
           },
           TEST_SECRET,
-          28800
+          28800,
+          issuedAt
         );
 
         const listRes = await app.fetch(
@@ -609,6 +628,7 @@ describe('Phase 46 Slice AS3 — Purchasing & Receiving, BOM Depletion, Cash Rec
         expect(refundRes.status).toBe(403);
       }
 
+      const issuedAt = Math.floor(Date.now() / 1000);
       const cashierToken = await generateJWT(
         {
           id: 'cashier-1',
@@ -616,11 +636,12 @@ describe('Phase 46 Slice AS3 — Purchasing & Receiving, BOM Depletion, Cash Rec
           role: 'cashier',
           tenantId: 'default',
           authVersion: 1,
-          authTime: Math.floor(Date.now() / 1000),
+          authTime: issuedAt,
           sessionType: 'staff-web',
         },
         TEST_SECRET,
-        28800
+        28800,
+        issuedAt
       );
       const cashierListRes = await app.fetch(
         new Request('https://test.aura/api/payments', {

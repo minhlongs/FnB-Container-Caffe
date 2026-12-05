@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { renderWithProviders, screen } from '@/test-utils';
+import { renderWithProviders, screen, fireEvent } from '@/test-utils';
 import { StitchCheckoutNew } from '../StitchCheckoutNew';
 import type { CheckoutNewSummary } from '../StitchCheckoutNew';
 
@@ -85,7 +85,8 @@ describe('StitchCheckoutNew', () => {
     );
     expect(screen.getByText('Espresso')).toBeTruthy();
     expect(screen.getByText('Latte')).toBeTruthy();
-    expect(container.textContent).toMatch(/\$18\.00/);
+    expect(container.textContent).toMatch(/₫18|18\s*₫/);
+    expect(container.textContent).not.toContain('$18.00');
   });
 
   it('renders order summary totals', () => {
@@ -94,9 +95,10 @@ describe('StitchCheckoutNew', () => {
     );
     expect(screen.getByText('Subtotal')).toBeTruthy();
     expect(screen.getByText('Service Fee (5%)')).toBeTruthy();
-    expect(container.textContent).toMatch(/\$18\.00/);
-    expect(container.textContent).toMatch(/\$2\.00/);
-    expect(container.textContent).toMatch(/\$21\.80/);
+    expect(container.textContent).toMatch(/₫18|18\s*₫/);
+    expect(container.textContent).toMatch(/₫2|2\s*₫/);
+    expect(container.textContent).toMatch(/₫22|22\s*₫/);
+    expect(container.textContent).not.toContain('$21.80');
   });
 
   it('renders place order button', () => {
@@ -113,12 +115,14 @@ describe('StitchCheckoutNew', () => {
     expect(screen.getByText('Payment Method')).toBeTruthy();
   });
 
-  it('offers only PayOS and COD', () => {
+  it('offers only PayOS and COD with localized cash label', () => {
     renderWithProviders(
       <StitchCheckoutNew summary={MOCK_SUMMARY} onPlaceOrder={vi.fn()} />,
     );
+    fireEvent.click(screen.getByRole('button', { name: /mang đi/i }));
     expect(screen.getByText('PayOS')).toBeTruthy();
-    expect(screen.getByText('Cash on Delivery')).toBeTruthy();
+    expect(screen.getByText('Tiền mặt')).toBeTruthy();
+    expect(screen.queryByText('Cash on Delivery')).toBeNull();
     expect(screen.getAllByRole('radio')).toHaveLength(2);
     expect(screen.queryByText(/MoMo|Apple Pay|Google Pay/i)).toBeNull();
   });

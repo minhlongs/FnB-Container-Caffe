@@ -1,3 +1,4 @@
+import { findContactCustomer } from '../../customer/phone';
 /**
  * Orders — Post-order side effects
  * Loyalty, notifications, inventory, analytics, ERPNext sync.
@@ -8,6 +9,8 @@ import { createMetricsCollector } from 'worker/src/lib/metrics-collector';
 import { generateId } from '../model/helpers';
 import { notifyTelegram } from '../notifications/telegram';
 import { deductInventoryForOrder } from '@aura/domain-inventory';
+import { isHeldOutOfKds } from '@aura/domain-kitchen';
+import { resolveTenantErpnextCredentials } from 'worker/src/lib/erpnext-credentials';
 import { syncOrderToERPNext } from 'worker/src/tree/erpnext/sync.js';
 import type { OrderSnapshotResult } from '../policies/order-snapshot';
 import { sanitizeCustomerIdentity } from '../policies/loyalty-trigger';
@@ -33,6 +36,22 @@ export interface PostOrderParams {
   snapshot: OrderSnapshotResult;
   validatedMethod: string;
   resolvedTableId: string | null;
+  initialPaymentStatus?: string;
+}
+
+export function formatKdsPushOriginLabel(input: {
+  orderType?: string | null;
+  tableId?: string | null;
+}): string {
+  const normalizedType = typeof input.orderType === 'string' ? input.orderType.trim().toLowerCase() : '';
+  if (normalizedType === 'delivery') {
+    return 'Giao tận nơi';
+  }
+  const rawTable = typeof input.tableId === 'string' ? input.tableId.trim() : '';
+  if (rawTable) {
+    return /^(bàn|table)\b/i.test(rawTable) ? rawTable : `Bàn ${rawTable}`;
+  }
+  return 'Mang đi';
 }
 
 export async function runPostOrderSideEffects(params: PostOrderParams): Promise<void> {
@@ -64,7 +83,18 @@ export async function runPostOrderSideEffects(params: PostOrderParams): Promise<
     data.customer_phone,
     data.customer_email,
   );
-  if (validEmail) {
+  let ambiguousContact = false;
+  let matchedCustomer: { id: string } | null = null;
+  if (!customerIdForCapture && (validPhone || validEmail)) {
+    try {
+      matchedCustomer = await findContactCustomer(db, effectiveTenant, validPhone, validEmail);
+    } catch {
+      ambiguousContact = true;
+    }
+  }
+  if (matchedCustomer) {
+    customerIdForCapture = matchedCustomer.id;
+  } else if (!customerIdForCapture && !ambiguousContact && validEmail) {
     const newCustId = generateId('CUST_');
     try {
       await db.prepare(`
@@ -92,7 +122,7 @@ export async function runPostOrderSideEffects(params: PostOrderParams): Promise<
       }
     }
     if (linkedCust) customerIdForCapture = linkedCust.id;
-  } else if (validPhone) {
+  } else if (!customerIdForCapture && !ambiguousContact && validPhone) {
     const digits = validPhone;
     if (digits.length >= 9 && digits.length <= 15) {
       let existing: { id: string } | null = null;
@@ -185,21 +215,38 @@ export async function runPostOrderSideEffects(params: PostOrderParams): Promise<
     })());
   }
 
-  if (ctx?.waitUntil) {
-    ctx.waitUntil(Promise.resolve(syncOrderToERPNext(
-      {
-        ERPNEXT_URL: (env as Record<string, string>).ERPNEXT_URL!,
-        ERPNEXT_API_KEY: (env as Record<string, string>).ERPNEXT_API_KEY!,
-        ERPNEXT_API_SECRET: (env as Record<string, string>).ERPNEXT_API_SECRET!
-      },
-      orderId,
-      {
-        customer_name: data.customer_name, customer_phone: data.customer_phone,
-        customer_id: undefined, table_id: resolvedTableId,
-        items: snapshot.items as unknown as Record<string, unknown>[],
-        total: snapshot.total, payment_method: validatedMethod, notes: data.notes ?? undefined
+  const isInitiallyPaid = ['paid', 'completed'].includes(String(params.initialPaymentStatus || '').trim().toLowerCase());
+
+  if (ctx?.waitUntil && isInitiallyPaid) {
+    ctx.waitUntil((async () => {
+      const creds = await resolveTenantErpnextCredentials(env, effectiveTenant);
+      if (!creds) {
+        return;
       }
-    )));
+      const mappedErpItems = snapshot.items.map((it) => ({
+        item_code: it.menuItemId,
+        product_id: it.menuItemId,
+        quantity: it.quantity,
+        unit_price: it.unitPriceCents,
+        rate: it.unitPriceCents,
+        subtotal: it.subtotalCents,
+        amount: it.subtotalCents,
+      }));
+      await syncOrderToERPNext(
+        {
+          ERPNEXT_URL: creds.url,
+          ERPNEXT_API_KEY: creds.apiKey,
+          ERPNEXT_API_SECRET: creds.apiSecret,
+        },
+        orderId,
+        {
+          customer_name: data.customer_name, customer_phone: data.customer_phone,
+          customer_id: undefined, table_id: resolvedTableId,
+          items: mappedErpItems,
+          total: snapshot.total, payment_method: validatedMethod, notes: data.notes ?? undefined
+        }
+      );
+    })());
   }
 
   if (validatedMethod === 'cod') {
@@ -213,15 +260,36 @@ export async function runPostOrderSideEffects(params: PostOrderParams): Promise<
     else await telegramPromise;
   }
 
-  const { sendPushToStaff } = await import('worker/src/tree/push/notifier.js');
-  const { STAFF_PUSH_ROLE } = await import('worker/src/tree/push/roles.js');
-  // @ts-ignore -- PushEnv needs AURA_DB binding
-  const pushPromise = sendPushToStaff(env, {
-    title: 'Đơn hàng mới 🍳',
-    body: `Bàn ${data.table_id || 'Mang đi'} — ${snapshot.items.length} món`,
-    data: { url: '/kds', orderId }
-  }, STAFF_PUSH_ROLE, undefined, effectiveTenant).catch(e => log.warn('Push notify failed:', { message: (e as Error).message }));
-  if (ctx?.waitUntil) ctx.waitUntil(pushPromise);
+  const heldFromKds = isHeldOutOfKds({
+    notes: data.notes,
+    items: snapshot.items,
+    payment_method: validatedMethod,
+    payment_status: params.initialPaymentStatus ?? (snapshot.total === 0 ? 'paid' : 'unpaid'),
+    status: 'pending',
+    order_type: data.order_type,
+  });
+  if (!heldFromKds) {
+    const { sendPushToStaff } = await import('worker/src/tree/push/notifier.js');
+    const { STAFF_PUSH_ROLE } = await import('worker/src/tree/push/roles.js');
+    const pushEnv: import('worker/src/tree/push/notifier').PushEnv = {
+      AURA_DB: db,
+      VAPID_PUBLIC_KEY: typeof env.VAPID_PUBLIC_KEY === 'string' ? env.VAPID_PUBLIC_KEY : undefined,
+      VAPID_PRIVATE_KEY: typeof env.VAPID_PRIVATE_KEY === 'string' ? env.VAPID_PRIVATE_KEY : undefined,
+      VAPID_EMAIL: typeof env.VAPID_EMAIL === 'string' ? env.VAPID_EMAIL : undefined,
+      PILOT_STORE: typeof env.PILOT_STORE === 'string' ? env.PILOT_STORE : undefined,
+    };
+    const originLabel = formatKdsPushOriginLabel({
+      orderType: data.order_type,
+      tableId: resolvedTableId ?? data.table_id,
+    });
+    const pushPromise = sendPushToStaff(pushEnv, {
+      title: 'Đơn hàng mới 🍳',
+      body: `${originLabel} — ${snapshot.items.length} món`,
+      data: { url: '/kds', orderId }
+    }, STAFF_PUSH_ROLE, undefined, effectiveTenant).catch(e => log.warn('Push notify failed:', { message: (e as Error).message }));
+    if (ctx?.waitUntil) ctx.waitUntil(pushPromise);
+    else await pushPromise;
+  }
 
   if (ctx?.waitUntil) {
     const mc = createMetricsCollector(db);
@@ -235,10 +303,23 @@ export async function runPostOrderSideEffects(params: PostOrderParams): Promise<
       env as unknown as import('worker/src/types/env').Env,
       orderId,
       snapshot.items.map(i => ({ product_id: i.menuItemId, quantity: i.quantity, name: i.name })),
-      params.tenantId
+      effectiveTenant
     );
   } catch (e) {
-    log.warn('Inventory deduction failed for order', { orderId, message: (e as Error).message });
+    const errMsg = (e as Error).message;
+    log.warn('Inventory deduction failed for order', { orderId, tenantId: effectiveTenant, message: errMsg });
+    try {
+      const mc = createMetricsCollector(db);
+      const metricPromise = mc.recordMetric('inventory_deduction_failed', 1, {
+        order_id: orderId,
+        tenant_id: effectiveTenant,
+        error: errMsg,
+      });
+      if (ctx?.waitUntil) ctx.waitUntil(metricPromise);
+      else await metricPromise;
+    } catch {
+      // Non-blocking metrics fallback
+    }
   }
 
   if (validEmail) {

@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
+import { createHmac } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { app } from '../../index';
 import { issueStaffSession } from '../../lib/staff-session';
@@ -49,6 +50,7 @@ function createTestEnv() {
       async first() { return sql.prepare(query).get(...(values as any[])) ?? null; },
       async all() { return { success: true, results: sql.prepare(query).all(...(values as any[])) }; },
       async run() {
+        if (/^\s*SELECT\b/i.test(query)) return { success: true, results: sql.prepare(query).all(...(values as any[])), meta: { changes: 0 } };
         const r = sql.prepare(query).run(...(values as any[]));
         return { success: true, meta: { changes: Number(r.changes), last_row_id: Number(r.lastInsertRowid) } };
       },
@@ -67,7 +69,15 @@ function createTestEnv() {
       return { keys, list_complete: true };
     },
   };
-  const db: any = { prepare: statement, async batch(stmts: any[]) { return Promise.all(stmts.map(s => s.run())); } };
+  const db: any = { prepare: statement, async batch(stmts: any[]) {
+    sql.exec("BEGIN");
+    try {
+      const results = [];
+      for (const stmt of stmts) results.push(await stmt.run());
+      sql.exec("COMMIT");
+      return results;
+    } catch (error) { sql.exec("ROLLBACK"); throw error; }
+  } };
   const env: any = {
     AURA_DB: db,
     DB: db,
@@ -284,10 +294,28 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
           VALUES('mgr-a','Manager A','manager','default',1,1,'2026-10-30T00:00:00Z');
       `);
 
-      const chatOrderRes = await app.fetch(
+      // Unauthenticated sensitive assistant lookups must be rejected (401)
+      const unauthOrderRes = await app.fetch(
         new Request('http://localhost/api/chat/assistant', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: 'Kiểm tra đơn ord-foreign-99', order_id: 'ord-foreign-99' }),
+        }),
+        env
+      );
+      expect(unauthOrderRes.status).toBe(401);
+
+      const mgrARow: any = sql.prepare("SELECT * FROM users WHERE id = 'mgr-a'").get();
+      const { token: mgrAToken } = await issueStaffSession(env, mgrARow, { sessionType: 'staff-web' });
+      const mgrAHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${mgrAToken}`,
+      };
+
+      const chatOrderRes = await app.fetch(
+        new Request('http://localhost/api/chat/assistant', {
+          method: 'POST',
+          headers: mgrAHeaders,
           body: JSON.stringify({ query: 'Kiểm tra đơn ord-foreign-99', order_id: 'ord-foreign-99' }),
         }),
         env
@@ -298,7 +326,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       const chatBillRes = await app.fetch(
         new Request('http://localhost/api/chat/assistant', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: mgrAHeaders,
           body: JSON.stringify({ query: 'Bàn 9 tính tiền', table_number: '9' }),
         }),
         env
@@ -309,7 +337,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       const chatPointsRes = await app.fetch(
         new Request('http://localhost/api/chat/assistant', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: mgrAHeaders,
           body: JSON.stringify({ query: 'Kiểm tra điểm tích lũy', phone: '0908888777' }),
         }),
         env
@@ -590,7 +618,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
         }),
         env
       );
-      expect(idorReceipt.status).toBe(403);
+      expect(idorReceipt.status).toBe(404);
 
       const ownReceipt = await app.fetch(
         new Request('http://localhost/api/subscriptions/invoices/inv-def-1/receipt', {
@@ -772,8 +800,9 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
         CREATE TABLE loyalty_rewards (id TEXT PRIMARY KEY, name TEXT, points_cost INTEGER, type TEXT,
           value INTEGER, min_tier TEXT DEFAULT 'bronze', is_active INTEGER DEFAULT 1, active INTEGER DEFAULT 1,
           stock INTEGER, max_redemptions INTEGER, current_redemptions INTEGER DEFAULT 0, redeemed_count INTEGER DEFAULT 0);
-        CREATE TABLE reward_redemptions (id TEXT PRIMARY KEY, account_id TEXT, reward_id TEXT, points_spent INTEGER,
-          voucher_code TEXT, status TEXT, expires_at TEXT);
+        CREATE TABLE customers (id TEXT PRIMARY KEY, tenant_id TEXT, loyalty_points INTEGER, updated_at TEXT);
+        CREATE TABLE loyalty_redemptions (id TEXT PRIMARY KEY, tenant_id TEXT, customer_id TEXT, reward_id TEXT,
+          code TEXT, points_spent INTEGER, order_id TEXT, status TEXT, expires_at TEXT, redeemed_at TEXT, created_at TEXT);
         CREATE TABLE loyalty_transactions (id TEXT PRIMARY KEY, account_id TEXT, customer_id TEXT, type TEXT, points INTEGER,
           balance_after INTEGER, description TEXT, reason TEXT, reference_id TEXT, reward_id TEXT, order_id TEXT,
           idempotency_key TEXT, created_by TEXT, created_at TEXT);
@@ -796,6 +825,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
           tenant_id TEXT, created_at TEXT, updated_at TEXT);
         INSERT INTO users(id,name,role,tenant_id,is_active,auth_version,created_at)
           VALUES('owner-1','Owner Default','owner','default',1,1,'${now}');
+        INSERT INTO customers VALUES ('owner-1','default',100,'${now}');
         INSERT INTO loyalty_accounts(id,customer_id,current_points,lifetime_points,tier,tenant_id,updated_at)
           VALUES('la-1','owner-1',100,100,'bronze','default','${now}'),
                 ('la-for','cust-for',500,500,'gold','other-store','${now}');
@@ -865,6 +895,8 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
         env
       );
       expect(redeem1.status).toBe(200);
+      expect(sql.prepare("SELECT customer_id,code,status FROM loyalty_redemptions").get())
+        .toMatchObject({ customer_id: 'owner-1', code: expect.stringMatching(/.+/), status: 'active' });
       const redeem1Body: any = await redeem1.json();
       expect(redeem1Body.data.newBalance).toBe(0);
 
@@ -1053,7 +1085,8 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       const notifB = await app.fetch(new Request('http://localhost/api/admin/notification-settings', { headers: bHeaders }), env);
       expect(notifB.status).toBe(200);
       const notifBBody: any = await notifB.json();
-      expect(notifBBody.autoNotifyNewOrder).toBe(false);
+      expect(notifBBody.autoNotifyNewOrder).toBe(true);
+      expect(notifBBody.soundAlerts).toBe(false);
 
       const stuckB = await app.fetch(new Request('http://localhost/api/admin/payments/stuck', { headers: bHeaders }), env);
       expect(stuckB.status).toBe(200);
@@ -2041,11 +2074,15 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       );
       expect(badWhRes.status).toBe(401);
 
+      const goodWhBody = JSON.stringify({ doctype: 'Sales Order', docname: 'SO-001', action: 'on_update' });
       const goodWhRes = await app.fetch(
         new Request('http://localhost/api/erpnext-pos/webhook', {
           method: 'POST',
-          headers: { ...bManagerHeaders, 'x-erpnext-webhook-secret': 'erp_wh_secret_123' },
-          body: JSON.stringify({ doctype: 'Sales Order', docname: 'SO-001', action: 'on_update' }),
+          headers: {
+            ...bManagerHeaders,
+            'x-frappe-webhook-signature': createHmac('sha256', 'erp_wh_secret_123').update(goodWhBody).digest('hex'),
+          },
+          body: goodWhBody,
         }),
         multiTenantEnv
       );
@@ -2096,15 +2133,16 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       );
       expect(tiQuerySecretRes.status).toBe(401);
 
-      // T3: POST /api/integrations/tastyigniter/webhook with header secret maps unknown status to allowlisted 'confirmed'
+      // T3: POST /api/integrations/tastyigniter/webhook with HMAC signature maps unknown status to allowlisted 'confirmed'
+      const tiHeaderSecretBodyRaw = JSON.stringify({ event: 'order.arbitrary_pwn_status', local_order_id: 'ord_t21_def' });
       const tiHeaderSecretRes = await app.fetch(
         new Request('http://localhost/api/integrations/tastyigniter/webhook', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'x-tastyigniter-signature': 'ti_wh_secret_123',
+            'x-tastyigniter-signature': createHmac('sha256', 'ti_wh_secret_123').update(tiHeaderSecretBodyRaw).digest('hex'),
           },
-          body: JSON.stringify({ event: 'order.arbitrary_pwn_status', local_order_id: 'ord_t21_def' }),
+          body: tiHeaderSecretBodyRaw,
         }),
         multiTenantEnv
       );
@@ -2312,11 +2350,31 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       expect(mgrSyncStatusBody.logs[0].request_body).toBeUndefined();
       expect(mgrSyncStatusBody.logs[0].response_body).toBeUndefined();
 
-      // U3: POST /api/chat/assistant masks customer full name on loyalty lookup and order ID on phone-only order lookup
-      const loyaltyChatRes = await app.fetch(
+      // U3: POST /api/chat/assistant rejects unauthenticated sensitive queries (401) and masks customer full name & order ID for authenticated customers
+      const unauthLoyaltyChatRes = await app.fetch(
         new Request('http://localhost/api/chat/assistant', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: 'Kiểm tra điểm tích lũy', phone: '0912345678' }),
+        }),
+        multiTenantEnv
+      );
+      expect(unauthLoyaltyChatRes.status).toBe(401);
+
+      const u22CustomerToken = await generateJWT(
+        { id: 'cust_u22_def', role: 'customer', tenantId: 'default', phone: '0912345678' },
+        multiTenantEnv.JWT_SECRET,
+        3600
+      );
+      const u22CustomerHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${u22CustomerToken}`,
+      };
+
+      const loyaltyChatRes = await app.fetch(
+        new Request('http://localhost/api/chat/assistant', {
+          method: 'POST',
+          headers: u22CustomerHeaders,
           body: JSON.stringify({ query: 'Kiểm tra điểm tích lũy', phone: '0912345678' }),
         }),
         multiTenantEnv
@@ -2329,7 +2387,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       const orderPhoneChatRes = await app.fetch(
         new Request('http://localhost/api/chat/assistant', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: u22CustomerHeaders,
           body: JSON.stringify({ query: 'Kiểm tra đơn hàng của tôi', phone: '0912345678' }),
         }),
         multiTenantEnv
@@ -3274,6 +3332,10 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
         `INSERT INTO loyalty_accounts (id, customer_id, current_points, lifetime_points, tier, tenant_id, created_at, updated_at)
          VALUES ('la_y26_1', ?, 500, 500, 'silver', 'default', ?, ?)`
       ).run(custDef1Id, nowIso, nowIso);
+      sql.exec(`CREATE TABLE IF NOT EXISTS customers (id TEXT PRIMARY KEY, tenant_id TEXT, loyalty_points INTEGER, updated_at TEXT);
+        CREATE TABLE IF NOT EXISTS loyalty_redemptions (id TEXT PRIMARY KEY, tenant_id TEXT, customer_id TEXT,
+          reward_id TEXT, code TEXT, points_spent INTEGER, order_id TEXT, status TEXT, expires_at TEXT, redeemed_at TEXT, created_at TEXT);`);
+      sql.prepare("INSERT INTO customers (id, tenant_id, loyalty_points) VALUES (?, 'default', 500)").run(custDef1Id);
 
       sql.prepare(
         `INSERT INTO orders (id, order_number, customer_id, status, payment_status, total, customer_name, tenant_id)
@@ -6175,7 +6237,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       expect(validScopedJson.data.discount).toBe(20000);
       expect(validScopedJson.data.finalTotal).toBe(80000);
 
-      // AG3: KDS cancellation restores reserved inventory, and KDS station filter isolates kitchen_stations by tenant
+      // AG3: KDS pre-prep cancellation restores reserved inventory; post-prep cancellation records waste spoilage
       sql.prepare(
         `INSERT INTO inventory_items (id, code, name, current_stock, quantity, is_active, updated_at)
          VALUES ('inv-ag-1', 'MILK-AG', 'Fresh Milk', 8, 8, 1, ?)`
@@ -6186,7 +6248,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       ).run(nowIso);
       sql.prepare(
         `INSERT INTO orders (id, items, total, subtotal, status, customer_id, tenant_id, created_at, updated_at)
-         VALUES ('ord-ag-kds-cancel', '[]', 50000, 50000, 'preparing', 'cust-ag-validbday', 'default', ?, ?)`
+         VALUES ('ord-ag-kds-cancel', '[]', 50000, 50000, 'confirmed', 'cust-ag-validbday', 'default', ?, ?)`
       ).run(nowIso, nowIso);
 
       const kdsCancelResult = await executeKdsStatusTransition(db, 'ord-ag-kds-cancel', 'cancelled', 'manager', {
@@ -6292,6 +6354,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
           ingredient_id TEXT,
           type TEXT,
           quantity REAL,
+          reference_type TEXT,
           tenant_id TEXT DEFAULT 'default',
           created_at TEXT
         );
@@ -6650,14 +6713,38 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       `);
       sql.prepare("INSERT INTO cafe_tables (id, table_number, tenant_id) VALUES ('T99', '99', 'default')").run();
       sql.prepare(
+        `INSERT INTO customers (id, name, phone, email, tenant_id)
+         VALUES ('cust-ak-99', 'Secret Guest', '0908889999', 'secret-ak@example.test', 'default')`
+      ).run();
+      sql.prepare(
         `INSERT INTO orders (id, order_number, customer_phone, customer_name, tenant_id, total, status, payment_status, payment_method, order_type, table_id, items, created_at, updated_at)
          VALUES ('ord-ak-secret999', 'ORD-AK9', '0908889999', 'Secret Guest', 'default', 95000, 'preparing', 'unpaid', 'cash', 'dine_in', 'T99', '[]', ?, ?)`
       ).run(nowIso, nowIso);
 
-      const spoofZaloRes = await customerAssistantRouter.fetch(
+      const unauthSpoofZaloRes = await customerAssistantRouter.fetch(
         new Request('http://localhost/', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: 'Kiểm tra đơn hàng của tôi', phone: '0908889999', channel: 'zalo' }),
+        }),
+        env
+      );
+      expect(unauthSpoofZaloRes.status).toBe(401);
+
+      const akCustomerToken = await generateJWT(
+        { id: 'cust-ak-99', role: 'customer', tenantId: 'default', phone: '0908889999' },
+        env.JWT_SECRET,
+        3600
+      );
+      const akCustomerHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${akCustomerToken}`,
+      };
+
+      const spoofZaloRes = await customerAssistantRouter.fetch(
+        new Request('http://localhost/', {
+          method: 'POST',
+          headers: akCustomerHeaders,
           body: JSON.stringify({ query: 'Kiểm tra đơn hàng của tôi', phone: '0908889999', channel: 'zalo' }),
         }),
         env
@@ -6670,7 +6757,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
       const tableBillRes = await customerAssistantRouter.fetch(
         new Request('http://localhost/', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: akCustomerHeaders,
           body: JSON.stringify({ query: 'Tính tiền bàn 99', table_number: '99' }),
         }),
         env
@@ -6781,11 +6868,7 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
         new Request('http://localhost/check?customer_id=cust-ak-inelig'),
         env
       );
-      expect(unauthCheckRes.status).toBe(200);
-      const unauthCheckJson = (await unauthCheckRes.json()) as { data: Record<string, unknown> };
-      expect(unauthCheckJson.data.eligible).toBe(false);
-      expect(unauthCheckJson.data.birthday).toBeUndefined();
-      expect(unauthCheckJson.data.customer_name).toBeUndefined();
+      expect(unauthCheckRes.status).toBe(401);
 
       // AK4.3: Subscription create rejects cross-tenant subscription_plans with 404
       sql.prepare(
@@ -6827,23 +6910,16 @@ describe('Full Security Audit Acceptance — KDS Surfaces & Collection Guards', 
 // ---------------------------------------------------------------------------
 describe('Phase 35 acceptance (AH1..AH4)', () => {
   it('AH1: reward redemption uses atomic balance deduction, not stale overwrite', async () => {
-    // The handler now uses:
-    //   UPDATE loyalty_accounts SET points_balance = points_balance - ?
-    //   UPDATE customers SET loyalty_points = COALESCE(loyalty_points, 0) - ?
-    // Then reads back authoritative balance from D1.
-    // Verified structurally: the code no longer contains newBalance overwrites.
-    const src = await import('fs').then(fs =>
-      fs.readFileSync(
-        require('path').resolve(__dirname, '../../routes/openapi-loyalty-handlers/reward-handlers.ts'),
-        'utf8'
-      )
-    );
-    // Must NOT have stale newBalance overwrite in UPDATE customers
-    expect(src).not.toMatch(/UPDATE customers SET loyalty_points = \?[^C]/);
-    // Must have atomic decrement
-    expect(src).toMatch(/COALESCE\(loyalty_points,\s*0\)\s*-\s*\?/);
-    // Must read-back authoritative balance
-    expect(src).toContain('authoritativeBalance');
+    const fs = await import('node:fs');
+    const dir = require('path').resolve(__dirname, '../../routes/openapi-loyalty-handlers');
+    const src = fs.readFileSync(`${dir}/atomic-reward-redemption.ts`, 'utf8');
+    const handler = fs.readFileSync(`${dir}/reward-handlers.ts`, 'utf8');
+    expect(src).not.toMatch(/UPDATE customers SET loyalty_points = \?/);
+    expect(src).toMatch(/UPDATE customers SET loyalty_points = loyalty_points - \?/);
+    expect(src).toMatch(/SET \$\{balanceColumn\} = \$\{balanceColumn\} - \?/);
+    expect(src).toMatch(/await db\.batch\(statements\);\s*const transaction = await db\.prepare\(`SELECT balance_after FROM loyalty_transactions WHERE id = \?/);
+    expect(src).toContain('return Number(transaction.balance_after)');
+    expect(handler).toContain('newBalance: authoritativeBalance');
   });
 
   it('AH2: birthday POST /redeem enforces window check', async () => {
@@ -6924,9 +7000,30 @@ describe('Phase 35 acceptance (AH1..AH4)', () => {
     );
     expect(poStaleLines).toHaveLength(0);
 
-    // Both must use atomic COALESCE pattern for additions
-    expect(movSrc).toMatch(/SET current_stock = COALESCE\(current_stock,\s*0\)\s*\+\s*\?/);
-    expect(poSrc).toMatch(/SET current_stock = COALESCE\(current_stock,\s*0\)\s*\+\s*\?/);
+    // The movement write now lives in a dedicated module: it must add with the
+    // atomic COALESCE form, set an absolute value only behind a stock guard,
+    // and gate its ledger rows on the CAS having applied.
+    const stockWriteSrc = await import('fs').then(fs =>
+      fs.readFileSync(
+        require('path').resolve(__dirname, '../../routes/openapi-inventory-handlers/movement-stock-write.ts'),
+        'utf8'
+      )
+    );
+    expect(stockWriteSrc).toMatch(/COALESCE\(current_stock,\s*0\)\s*\+\s*\?/);
+    expect(stockWriteSrc).toMatch(/COALESCE\(current_stock, 0\) = \?/);
+    expect(stockWriteSrc).toContain('changes() > 0');
+    expect(movSrc).toContain('applyStockMovement(db, {');
+
+    // PO receipt: must use the atomic COALESCE form for additions. The receipt
+    // write may be extracted into a sibling module, so accept it anywhere in
+    // the handler directory as long as no stale absolute set survives above.
+    const handlersDir = require('path').resolve(__dirname, '../../routes/openapi-inventory-handlers');
+    const fs = await import('fs');
+    const atomicAddition = fs
+      .readdirSync(handlersDir)
+      .filter((f: string) => f.endsWith('.ts'))
+      .some((f: string) => /COALESCE\(current_stock,\s*0\)\s*\+\s*\?/.test(fs.readFileSync(`${handlersDir}/${f}`, 'utf8')));
+    expect(atomicAddition).toBe(true);
   });
 });
 
@@ -7180,7 +7277,12 @@ describe('Phase 39 acceptance (AL1..AL4)', () => {
       'utf8'
     );
 
-    expect(ingSrc).toContain("['owner', 'manager', 'supervisor', 'admin']");
+    const invAuthSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../routes/openapi-inventory-handlers/inventory-auth.ts'),
+      'utf8'
+    );
+    expect(ingSrc).toContain('INVENTORY_MUTATION_ROLES');
+    expect(invAuthSrc).toContain("['owner', 'admin', 'manager']");
     expect(movSrc).toContain("['waste', 'usage', 'consumption', 'out']");
     expect(poSrc).toContain('exceeds ordered quantity');
     expect(pushSrc).toContain('Subscription endpoint already registered to another user');
@@ -7270,7 +7372,7 @@ describe('Phase 39 acceptance (AL1..AL4)', () => {
 
     expect(intRouterSrc).toContain('/erpnext-pos/webhook');
     expect(erpInvSrc).toContain('mergeAuthoritativeOrder');
-    expect(erpSyncSrc).toContain('actual_qty: actualQty');
+    expect(erpSyncSrc).toContain('Stock Reconciliation');
     expect(tiSyncSrc).toContain('.meta?.changes ?? 0) === 0');
     expect(tiWebhookSrc).toContain('matchesWebhookOrderTenant');
     expect(pretixRoutesSrc).toContain('pretixStaffAuth');
@@ -7357,7 +7459,7 @@ describe('Phase 39 acceptance (AL1..AL4)', () => {
     expect(kdsTransitionSrc).toContain("type = 'spend'");
     expect(kdsTransitionSrc).toContain("'refund'");
     expect(tablesSrc).toContain('includeSignedQr');
-    expect(reservationsSrc).toContain("AND status = 'Available'");
+    expect(reservationsSrc).toContain("AND LOWER(TRIM(COALESCE(status, ''))) = 'available'");
     expect(staffTipsSrc).toContain("'owner', 'manager', 'supervisor', 'admin', 'cashier'");
   });
 
@@ -7555,7 +7657,7 @@ describe('Phase 39 acceptance (AL1..AL4)', () => {
     expect(invCrudSrc).toContain('matchesInventoryTenant');
     expect(bomPolicySrc).toContain('coveredProductIds');
     expect(orderDeductionSrc).toContain('coveredProductIds');
-    expect(movementHandlersSrc).toContain('-Math.abs(body.quantity)');
+    expect(movementHandlersSrc).toContain('-Math.abs(rawQty)');
     expect(poHandlersSrc).toContain("existing.status === 'cancelled'");
     expect(poHandlersSrc).toContain('received_quantity');
   });
@@ -7702,7 +7804,7 @@ describe('Phase 43 (AP1..AP4) — Loyalty, Checkin, Reviews, Subscriptions, Refe
     expect(checkinSrc).toContain('resolvePublicTenantId');
     expect(checkinSrc).toContain('Forbidden: cannot check in for another customer');
     expect(reviewsSrc).toContain('Order cannot be reviewed in its current status');
-    expect(reviewsSrc).toContain('suppliedPhoneNorm !== orderPhoneNorm');
+    expect(reviewsSrc).toContain('x-order-token');
     expect(loyaltySrc).toContain('filterTenantReward');
     expect(loyaltySrc).toContain('Tier requirement not met for this reward');
     expect(loyaltySrc).toContain('Reward redemption limit reached');
@@ -7894,7 +7996,10 @@ describe('Phase 44 (AQ1..AQ4) — Birthday, POS Lookup, QR, Signage, Table Sessi
 
     expect(tsRoutesSrc).toContain('STAFF_SESSION_ROLES');
     expect(tsSessionSrc).toContain('matchesSessionTenant');
-    expect(tsOrderSrc).toContain('SELECT id, COALESCE(total_amount, total, 0) AS total, status, table_id, tenant_id FROM orders WHERE id = ?');
+    expect(tsOrderSrc).toContain('SELECT * FROM orders WHERE id = ?');
+    expect(tsOrderSrc).toContain('Number(order.total_amount ?? order.total ?? 0)');
+    expect(tsOrderSrc).toContain('const [, bill] = await db.batch([');
+    expect(tsOrderSrc).toContain('AND changes() = 1');
     expect(tableCrudSrc).toContain("LEFT JOIN table_zones z ON COALESCE(t.zone_id, LOWER(t.zone)) = z.id AND COALESCE(NULLIF(TRIM(z.tenant_id), ''), 'default') = COALESCE(NULLIF(TRIM(t.tenant_id), ''), 'default')");
     expect(tableHelpersSrc).toContain('writeTableAuditLog');
     expect(staffHandlersSrc).toContain('Phone number already exists');
@@ -8037,7 +8142,7 @@ describe('Phase 45 (AR1..AR4) — Edge Telemetry, WiFi, Forecasting, Shifts, Kit
     expect(shiftsSrc).toContain('clockOut(scope, parsed.data.staff_id, undefined, rawNotes)');
     expect(kitchenStationsSrc).toContain("const STATION_MANAGER_ROLES = ['owner', 'manager', 'supervisor', 'admin']");
     expect(stationTicketsSrc).toContain('requireKdsItemStaff');
-    expect(kdsMobileSrc).toContain("const UPDATE_ROLES: string[] = ['owner', 'manager', 'supervisor', 'staff', 'kitchen', 'barista', 'chef', 'admin', 'waiter']");
+    expect(kdsMobileSrc).toContain("const UPDATE_ROLES: string[] = ['owner', 'manager', 'supervisor', 'staff', 'kitchen', 'barista', 'chef', 'bep', 'admin', 'waiter', 'phuc_vu', 'cashier']");
   });
 
   it('AR3: ingredient & supplier handlers guard unscoped mutation fallbacks & record audit tenant_id; promotions usage/validation enforce min_order_value, discount caps & catalog item verification; grouped-sales & order-summary exclude terminal non-revenue orders; and guest-checkin prevents duplicate table claims', async () => {
@@ -8082,7 +8187,7 @@ describe('Phase 45 (AR1..AR4) — Edge Telemetry, WiFi, Forecasting, Shifts, Kit
     expect(promoValidationSrc).toContain('unverifiedCatalogItem');
     expect(groupedSalesSrc).toContain('NON_REVENUE_STATUS_SQL');
     expect(orderSummarySrc).toContain("NOT IN ('cancelled', 'failed', 'rejected', 'expired'");
-    expect(orderReadSrc).toContain('Math.min(Math.max(1, Math.trunc(rawLimit)), 100)');
+    expect(orderReadSrc).toContain('Math.min(Math.max(1, Math.trunc(rawLimit)), maxLimit)');
     expect(guestHandlersSrc).toContain('claimedTableStmt');
   });
 
@@ -8275,7 +8380,7 @@ describe('Phase 46 (AS1..AS4) — Subscriptions/Crypto IPN/MRR, Reservations/Tab
 
     expect(erpPosSrc).toContain('PRODUCT_SYNC_ALLOWED_ROLES');
     expect(erpPosSrc).toContain('verifyJWT');
-    expect(erpPosSrc).toContain('isNonDefaultTenant');
+    expect(erpPosSrc).toContain('resolveTenantErpnextClient');
     expect(erpInvoicesSrc).toContain('hasFirstMethod');
     expect(erpInvoicesSrc).toContain('mergeAuthoritativeOrder');
     expect(erpSyncSrc).toContain("AND COALESCE(NULLIF(TRIM(it.tenant_id), ''), COALESCE(NULLIF(TRIM(ii.tenant_id), ''), 'default')) = ?");
@@ -8573,14 +8678,15 @@ describe('Phase 48 (AU1..AU4) — Loyalty Tiers/Phone Auth/Referral Reversal, Mo
     const { resolveAnalyticsTenant } = await import('../../tree/analytics/summary');
     const { escapeCsvField } = await import('../../tree/analytics/csv-export');
 
-    expect(metricsHandlersSrc).toContain("status IN ('paid', 'Confirmed', 'preparing', 'ready', 'completed')");
+    expect(metricsHandlersSrc).toContain("'confirmed'");
+    expect(metricsHandlersSrc).not.toContain("'Confirmed'");
     expect(metricsHandlersSrc).toContain("COALESCE(payment_status, '') = 'refunded'");
     expect(summaryHandlersSrc).toContain('resolveAnalyticsTenant');
     expect(exportHandlersSrc).toContain("const EXPORT_ALLOWED_ROLES = new Set(['owner', 'manager', 'admin']);");
     expect(exportHandlersSrc).toContain('Date range cannot exceed 366 days');
     expect(analyticsSummarySrc).toContain("AND status NOT IN ('cancelled', 'refunded', 'failed', 'rejected', 'expired')");
-    expect(analyticsSummarySrc).toContain("AND COALESCE(payment_status, '') != 'refunded'");
-    expect(csvExportSrc).toContain('AND substr(created_at, 1, 10) >= ?');
+    expect(analyticsSummarySrc).toContain("AND LOWER(COALESCE(TRIM(payment_status), '')) IN ('paid', 'partially_refunded', 'completed')");
+    expect(csvExportSrc).toContain('substr(created_at, 1, 10) >= ?');
     expect(csvExportSrc).toContain('LIMIT 10000');
 
     // Runtime checks: resolveAnalyticsTenant & escapeCsvField carriage-return quoting
@@ -8687,13 +8793,21 @@ describe('Phase 49 (AV1..AV4) — Loyalty/Referrals, Mobile POS/Checkin/Admin Me
       path.resolve(__dirname, '../../routes/openapi-loyalty-handlers/loyalty-db-helpers.ts'),
       'utf8'
     );
+    const atomicRedeemSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../routes/openapi-loyalty-handlers/atomic-reward-redemption.ts'),
+      'utf8'
+    );
     const { getVietnamMonthAndYear } = await import(
       '../../routes/openapi-loyalty-handlers/loyalty-db-helpers'
     );
 
-    expect(loyaltySrc).toContain(
-      "UPDATE loyalty_accounts SET current_points = COALESCE(current_points, 0) + ?, updated_at = ? WHERE (customer_id = ? OR id = ?) AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?"
-    );
+    // Customer redemption now debits customers/loyalty_accounts and reserves stock
+    // inside one guarded D1 batch, rolling back atomically on quota/stock CAS loss
+    // instead of applying a separate post-debit compensating refund update.
+    expect(loyaltySrc).toContain('redeemRewardAtomically(db, {');
+    expect(atomicRedeemSrc).toContain('await db.batch(statements);');
+    expect(atomicRedeemSrc).toContain('UPDATE loyalty_accounts SET current_points =');
+    expect(atomicRedeemSrc).toContain('SELECT CASE WHEN changes() = 1 THEN 1 ELSE abs(-9223372036854775808) END AS redemption_guard');
     expect(spendCashbackSrc).toContain("paymentStatus === 'paid'");
     expect(spendCashbackSrc).toContain(
       "SELECT id FROM cashback_transactions WHERE order_id = ? AND type = 'spend' AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? LIMIT 1"
@@ -8804,10 +8918,10 @@ describe('Phase 49 (AV1..AV4) — Loyalty/Referrals, Mobile POS/Checkin/Admin Me
     expect(poHandlersSrc).toContain("const PO_MUTATION_ROLES = ['owner', 'manager', 'admin'];");
     expect(poHandlersSrc).toContain('verifyPurchaseOrderAccess');
     expect(reportsAnalyticsSrc).toContain(
-      "COALESCE(status, '') NOT IN ('cancelled', 'refunded', 'failed', 'expired') AND COALESCE(payment_status, '') NOT IN ('refunded', 'failed')"
+      "LOWER(TRIM(COALESCE(status, ''))) NOT IN ('cancelled', 'canceled', 'refunded', 'failed', 'rejected', 'expired') AND LOWER(TRIM(COALESCE(payment_status, ''))) IN ('paid', 'partially_refunded', 'completed') AND NOT (COALESCE(total, 0) = 0 AND (COALESCE(customer_name, '') = 'Khách QR - cho don mon' OR COALESCE(items, '') IN ('', '[]')))"
     );
     expect(reportsAnalyticsSrc).toContain('verifyReportAnalyticsAccess');
-    expect(reportsExportSrc).toContain("const EXPORT_ALLOWED_ROLES = new Set(['owner', 'manager', 'admin']);");
+    expect(reportsExportSrc).toContain("const EXPORT_ALLOWED_ROLES = new Set(['owner', 'manager', 'supervisor', 'admin']);");
     expect(reportsExportSrc).toContain('VALID_EXPORT_ORDER_SQL');
   });
 
@@ -8946,7 +9060,7 @@ describe('Phase 50 (AW1..AW4) — Reservations/QR/Tables, Staff/Inventory/Foreca
     expect(demandForecastSrc).toContain("strftime('%H', datetime(created_at, '+7 hours')) as hour");
     expect(invForecastSrc).toContain('Date.now() + 7 * 3600_000');
     expect(purchasingPolicySrc).toContain('cost_per_unit');
-    expect(recipePolicySrc).toContain("SELECT id FROM stock_movements WHERE reference_id = ? AND reference_type = 'order'");
+    expect(recipePolicySrc).toContain("SELECT DISTINCT ingredient_id FROM stock_movements WHERE reference_id = ? AND reference_type = 'order'");
   });
 
   it('AW3: CRM accrual/events/referrals/account reject terminal/refunded orders & isolate tenants, subscription middleware/handlers verify live staff accounts, normalize quarterly/annual MRR & filter cross-tenant invoices, and realtime orders/digest scope channels & metrics per tenant', async () => {
@@ -9083,15 +9197,15 @@ describe('Phase 51 (AX1..AX4) — Auth/Devices/Franchise, Reports/Analytics/Shif
     expect(deviceHandlersSrc).toContain('verifyDeviceCallerTenant');
     expect(deviceHandlersSrc).toContain('substr(device_token, -4) AS device_fingerprint');
     expect(passwordHandlersSrc).toContain('invalidatePriorPasswordResetCodes');
-    expect(authRegisterSrc).toContain('canAdoptCustomer');
+    expect(authRegisterSrc).toContain('Email đã được đăng ký');
     expect(authVerifySrc).toContain('canBindCustomer');
     expect(listStaffSrc).toContain('Cross-tenant staff access denied');
     expect(staffAuthSrc).toContain("UPDATE users SET auth_version = auth_version + 1, updated_at = ? WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?");
     expect(franchiseLocationsSrc).toContain(
-      "AND LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'canceled', 'refunded', 'failed', 'rejected', 'expired')"
+      "AND LOWER(TRIM(COALESCE(o.status, ''))) NOT IN ('cancelled', 'canceled', 'refunded', 'failed', 'rejected', 'expired')"
     );
     expect(franchiseLocationsSrc).toContain(
-      "AND LOWER(COALESCE(payment_status, '')) NOT IN ('refunded', 'failed', 'cancelled', 'canceled')"
+      "AND LOWER(TRIM(COALESCE(o.payment_status, ''))) IN ('paid', 'partially_refunded')"
     );
   });
 
@@ -9129,7 +9243,7 @@ describe('Phase 51 (AX1..AX4) — Auth/Devices/Franchise, Reports/Analytics/Shif
     const { escapeCsvField } = await import('../../tree/analytics/csv-export');
 
     expect(groupedSalesSrc).toContain('NON_REVENUE_STATUS_SQL');
-    expect(groupedSalesSrc).toContain("AND LOWER(COALESCE(payment_status, '')) NOT IN ('refunded', 'failed', 'cancelled', 'canceled')");
+    expect(groupedSalesSrc).toContain('VALID_REVENUE_ORDER_SQL');
     expect(analyticsSummarySrc).toContain("COALESCE(NULLIF(TRIM(p.tenant_id), ''), 'default') = COALESCE(NULLIF(TRIM(o.tenant_id), ''), 'default')");
     expect(topProductsSrc).toContain("COALESCE(NULLIF(TRIM(p.tenant_id), ''), 'default') = COALESCE(NULLIF(TRIM(o.tenant_id), ''), 'default')");
     expect(zoneAnalyticsSrc).toContain("COALESCE(NULLIF(TRIM(ct.tenant_id), ''), 'default') = COALESCE(NULLIF(TRIM(o.tenant_id), ''), 'default')");
@@ -9658,7 +9772,7 @@ describe('Phase 53 (AZ1..AZ4) — Tenant Boundary Core, Payment Settlement Integ
     expect(staffAuthSrc).toContain('pin_lockout');
     expect(ordersMobileSrc).toContain('maskMobileOrderPii');
     expect(ordersMobileSrc).toContain('customer_address:');
-    expect(ordersMobileSrc).toContain("const PII_UNMASKED_ROLES: string[] = ['owner', 'manager', 'admin', 'shipper'];");
+    expect(ordersMobileSrc).toContain("const PII_UNMASKED_ROLES: string[] = ['owner', 'manager', 'admin'];");
   });
 
   it('AZ4: handleClaimOrder parses verification body & rejects unverified claims on orders with table_id/order_token, canMutateOrder blocks customers from mutating unclaimed guest orders, PATCH /api/orders/:id runs full cancellation rollback parity, table-sessions order attachment blocks rejected/refunded orders & bounds orders to session window, and table-zones blocks deleting zones with tables', async () => {

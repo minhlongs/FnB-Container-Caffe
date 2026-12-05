@@ -12,9 +12,9 @@ type ExtendedOrder = AdminOrder & {
 export function RefundAction({ order, userRole, onRefund, t }: RefundActionProps) {
   const ord = order as ExtendedOrder;
   const refundStatus = ord.refund_status ?? null;
-  const isAlreadyRefunded = refundStatus === 'refunded' || refundStatus === 'partial';
+  const isAlreadyRefunded = refundStatus === 'refunded' || refundStatus === 'completed';
 
-  const allowedRoles = ['owner', 'manager', 'admin', 'staff'];
+  const allowedRoles = ['owner', 'manager', 'admin'];
   if (!userRole || !allowedRoles.includes(userRole)) {
     return null;
   }
@@ -36,7 +36,7 @@ export function RefundAction({ order, userRole, onRefund, t }: RefundActionProps
         'px-2 py-0.5 rounded text-[10px] font-medium transition-colors',
         isAlreadyRefunded
           ? 'bg-surface/60 text-muted cursor-not-allowed'
-          : 'bg-amber-500/15 text-amber-300 hover:bg-amber-500/25',
+          : 'bg-[var(--aura-tertiary,#efbd8a)]/15 text-[var(--aura-tertiary,#efbd8a)] hover:bg-[var(--aura-tertiary,#efbd8a)]/25',
       )}
       title={isAlreadyRefunded ? t('adminOrders.refundAlready') : t('adminOrders.refundBtn')}
     >
