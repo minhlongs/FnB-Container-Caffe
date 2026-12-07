@@ -41,15 +41,22 @@ function getRequestedTenantOverride(context: Context<{ Bindings: Env }>): string
   return unique[0] || '';
 }
 
-const VIEW_ROLES: string[] = ['owner', 'manager', 'supervisor', 'staff', 'waiter', 'kitchen', 'barista', 'chef', 'admin', 'cashier'];
-const UPDATE_ROLES: string[] = ['owner', 'manager', 'supervisor', 'waiter', 'admin', 'cashier'];
+const VIEW_ROLES: string[] = ['owner', 'manager', 'supervisor', 'staff', 'waiter', 'phuc_vu', 'kitchen', 'barista', 'chef', 'bep', 'admin', 'cashier', 'shipper', 'rider'];
+const UPDATE_ROLES: string[] = ['owner', 'manager', 'supervisor', 'staff', 'waiter', 'phuc_vu', 'admin', 'cashier'];
 
-const D1_TO_MOBILE_STATUS: Record<string, 'free' | 'occupied' | 'reserved'> = {
+const D1_TO_MOBILE_STATUS: Record<string, 'free' | 'occupied' | 'reserved' | 'maintenance' | 'cleaning'> = {
   available: 'free',
   free: 'free',
   occupied: 'occupied',
   overdue: 'occupied',
   reserved: 'reserved',
+  maintenance: 'maintenance',
+  out_of_order: 'maintenance',
+  outoforder: 'maintenance',
+  disabled: 'maintenance',
+  inactive: 'maintenance',
+  cleaning: 'cleaning',
+  dirty: 'cleaning',
 };
 
 const MOBILE_TO_D1_STATUS: Record<'free' | 'occupied' | 'reserved', string> = {
@@ -59,8 +66,8 @@ const MOBILE_TO_D1_STATUS: Record<'free' | 'occupied' | 'reserved', string> = {
 };
 
 function normalizeMobileTableRow(row: Record<string, unknown>) {
-  const rawStatus = String(row.status ?? 'free').toLowerCase();
-  const status = D1_TO_MOBILE_STATUS[rawStatus] ?? 'free';
+  const rawStatus = String(row.status ?? 'free').trim().toLowerCase();
+  const status = D1_TO_MOBILE_STATUS[rawStatus] ?? 'maintenance';
   const rawTableNum = row.table_number ?? row.number;
   const parsedNum =
     typeof rawTableNum === 'number'
@@ -281,7 +288,7 @@ export async function updateTableStatus(
     if (requestedStatus === 'free') {
       try {
         const orderStmt = context.env.AURA_DB.prepare(
-          "SELECT id, table_id, status, payment_status, tenant_id FROM orders WHERE table_id = ? AND LOWER(COALESCE(status, 'pending')) NOT IN ('completed', 'cancelled', 'rejected', 'failed', 'expired', 'refunded') AND LOWER(COALESCE(payment_status, 'unpaid')) NOT IN ('paid', 'refunded') AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? LIMIT 5"
+          "SELECT id, table_id, status, payment_status, tenant_id FROM orders WHERE table_id = ? AND LOWER(COALESCE(status, 'pending')) NOT IN ('completed', 'cancelled', 'canceled', 'rejected', 'failed', 'expired', 'refunded') AND LOWER(COALESCE(payment_status, 'unpaid')) NOT IN ('paid', 'completed', 'refunded', 'cancelled', 'canceled') AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? LIMIT 5"
         );
         const orderRes = await (typeof orderStmt.bind === 'function'
           ? orderStmt.bind(tableId, effectiveTableTenant)
@@ -292,8 +299,8 @@ export async function updateTableStatus(
           if (!matchesTenantRow(o, effectiveTableTenant)) return false;
           const st = String(o.status ?? 'pending').trim().toLowerCase();
           const pay = String(o.payment_status ?? 'unpaid').trim().toLowerCase();
-          if (['completed', 'cancelled', 'rejected', 'failed', 'expired', 'refunded'].includes(st)) return false;
-          if (['paid', 'refunded'].includes(pay)) return false;
+          if (['completed', 'cancelled', 'canceled', 'rejected', 'failed', 'expired', 'refunded'].includes(st)) return false;
+          if (['paid', 'completed', 'refunded', 'cancelled', 'canceled'].includes(pay)) return false;
           return true;
         });
         if (activeOrders.length > 0) {
@@ -312,29 +319,46 @@ export async function updateTableStatus(
             try {
               if (isDefaultUnitMock) {
                 await context.env.AURA_DB
-                  .prepare("UPDATE cafe_tables SET status = ?, current_order_id = NULL WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = 'default' AND id = ?")
+                  .prepare("UPDATE cafe_tables SET status = ?, current_order_id = NULL, current_session_id = NULL WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = 'default' AND id = ?")
                   .bind(normalizedStatus, tableId)
                   .run();
               } else {
                 await context.env.AURA_DB
-                  .prepare("UPDATE cafe_tables SET status = ?, current_order_id = NULL WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?")
+                  .prepare("UPDATE cafe_tables SET status = ?, current_order_id = NULL, current_session_id = NULL WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?")
                   .bind(normalizedStatus, tableId, effectiveTableTenant)
                   .run();
               }
-            } catch (clearErr) {
-              if (String((clearErr as Error)?.message || '').includes('no such table')) {
-                throw clearErr;
+            } catch (clearSessionErr) {
+              if (String((clearSessionErr as Error)?.message || '').includes('no such table')) {
+                throw clearSessionErr;
               }
-              if (isDefaultUnitMock) {
-                await context.env.AURA_DB
-                  .prepare("UPDATE cafe_tables SET status = ? WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = 'default' AND id = ?")
-                  .bind(normalizedStatus, tableId)
-                  .run();
-              } else {
-                await context.env.AURA_DB
-                  .prepare("UPDATE cafe_tables SET status = ? WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?")
-                  .bind(normalizedStatus, tableId, effectiveTableTenant)
-                  .run();
+              try {
+                if (isDefaultUnitMock) {
+                  await context.env.AURA_DB
+                    .prepare("UPDATE cafe_tables SET status = ?, current_order_id = NULL WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = 'default' AND id = ?")
+                    .bind(normalizedStatus, tableId)
+                    .run();
+                } else {
+                  await context.env.AURA_DB
+                    .prepare("UPDATE cafe_tables SET status = ?, current_order_id = NULL WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?")
+                    .bind(normalizedStatus, tableId, effectiveTableTenant)
+                    .run();
+                }
+              } catch (clearErr) {
+                if (String((clearErr as Error)?.message || '').includes('no such table')) {
+                  throw clearErr;
+                }
+                if (isDefaultUnitMock) {
+                  await context.env.AURA_DB
+                    .prepare("UPDATE cafe_tables SET status = ? WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = 'default' AND id = ?")
+                    .bind(normalizedStatus, tableId)
+                    .run();
+                } else {
+                  await context.env.AURA_DB
+                    .prepare("UPDATE cafe_tables SET status = ? WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?")
+                    .bind(normalizedStatus, tableId, effectiveTableTenant)
+                    .run();
+                }
               }
             }
           } else if (isDefaultUnitMock) {
@@ -355,14 +379,21 @@ export async function updateTableStatus(
           if (requestedStatus === 'free') {
             try {
               await context.env.AURA_DB
-                .prepare('UPDATE cafe_tables SET status = ?, current_order_id = NULL WHERE id = ?')
+                .prepare('UPDATE cafe_tables SET status = ?, current_order_id = NULL, current_session_id = NULL WHERE id = ?')
                 .bind(normalizedStatus, tableId)
                 .run();
             } catch {
-              await context.env.AURA_DB
-                .prepare('UPDATE cafe_tables SET status = ? WHERE id = ?')
-                .bind(normalizedStatus, tableId)
-                .run();
+              try {
+                await context.env.AURA_DB
+                  .prepare('UPDATE cafe_tables SET status = ?, current_order_id = NULL WHERE id = ?')
+                  .bind(normalizedStatus, tableId)
+                  .run();
+              } catch {
+                await context.env.AURA_DB
+                  .prepare('UPDATE cafe_tables SET status = ? WHERE id = ?')
+                  .bind(normalizedStatus, tableId)
+                  .run();
+              }
             }
           } else {
             await context.env.AURA_DB
@@ -407,13 +438,13 @@ export async function updateTableStatus(
     if (requestedStatus === 'free') {
       try {
         await context.env.AURA_DB
-          .prepare("UPDATE table_sessions SET status = 'closed', closed_at = ?, updated_at = ? WHERE table_id = ? AND (status IN ('active', 'ordering') OR status IN ('occupied', 'seated')) AND (COALESCE(tenant_id, 'default') = ? OR COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?4)")
+          .prepare("UPDATE table_sessions SET status = 'closed', closed_at = ?, updated_at = ? WHERE table_id = ? AND (status IN ('active', 'ordering') OR status IN ('occupied', 'seated', 'paying')) AND (COALESCE(tenant_id, 'default') = ? OR COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?4)")
           .bind(now, now, tableId, effectiveTableTenant)
           .run()
           .catch(() => {
             if (effectiveTableTenant === 'default') {
               return context.env.AURA_DB
-                .prepare("UPDATE table_sessions SET status = 'closed', closed_at = ?, updated_at = ? WHERE table_id = ? AND (status IN ('active', 'ordering') OR status IN ('occupied', 'seated'))")
+                .prepare("UPDATE table_sessions SET status = 'closed', closed_at = ?, updated_at = ? WHERE table_id = ? AND (status IN ('active', 'ordering') OR status IN ('occupied', 'seated', 'paying'))")
                 .bind(now, now, tableId)
                 .run();
             }

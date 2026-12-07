@@ -7,6 +7,7 @@ export interface SessionSnapshot {
   userId: string | null;
   tenantId: string;
   userScope: string;
+  role?: string;
 }
 const EVENT = 'aura:session-change';
 let revision = 0;
@@ -59,11 +60,20 @@ function publish(error: string | null = null) {
 export function saveClientSession(token: string, user: ClientSessionUser, deviceToken?: string | null) {
   revision++;
   try {
-    const previous = readClientSession().user;
-    if (previous?.id !== user.id || previous?.tenantId !== user.tenantId || previous?.role !== user.role) {
-      accountScopedKeys.forEach(key => localStorage.removeItem(key));
-      try { sessionStorage.removeItem('aura_checkout_intent_v1'); } catch { /* ignore */ }
-      void offlineDb.clear().catch(() => {});
+    const previous = readSessionSnapshot();
+    const next = readSessionSnapshot({ token, user, deviceToken: null, error: null });
+    if (!isSameAccountScope(previous, next)) {
+      // During active checkout, preserve cart so guest login during checkout doesn't lose items.
+      // Cart will be cleared after order is acknowledged (see acknowledgeCheckoutOrder in checkout-intent.ts).
+      const hasActiveCheckoutIntent = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('aura_checkout_intent_v1');
+      const keysToClear = hasActiveCheckoutIntent
+        ? accountScopedKeys.filter(k => !cartScopedKeys.includes(k))
+        : accountScopedKeys;
+      keysToClear.forEach(key => localStorage.removeItem(key));
+      if (!hasActiveCheckoutIntent) {
+        try { sessionStorage.removeItem('aura_checkout_intent_v1'); } catch { /* ignore */ }
+      }
+      void offlineDb.clearCachesAndSynced().catch(() => {});
     }
     for (const key of ['aura_auth_user', 'aura_user_data', 'mobile_user']) localStorage.setItem(key, JSON.stringify(user));
     for (const key of ['mobile_token', 'aura_auth_token']) localStorage.setItem(key, token);
@@ -78,7 +88,7 @@ export function invalidateClientSession(expectedToken?: string | null, error: st
     sessionKeys.forEach(key => localStorage.removeItem(key));
     if (forgetDevice) ['mobile_device', 'aura_device_token'].forEach(key => localStorage.removeItem(key));
     try { sessionStorage.removeItem('aura_checkout_intent_v1'); } catch { /* ignore */ }
-    void offlineDb.clear().catch(() => {});
+    void offlineDb.clearCachesAndSynced().catch(() => {});
     if (typeof navigator !== 'undefined' && navigator.serviceWorker?.controller) {
       navigator.serviceWorker.controller.postMessage({ type: 'CLEAR_AUTH_CACHE' });
     }
@@ -136,14 +146,17 @@ export function readSessionSnapshot(sessionInput?: ReturnType<typeof readClientS
     userId,
     tenantId,
     userScope,
+    ...(typeof rawUser?.role === 'string' ? { role: rawUser.role } : {}),
   };
+}
+export function isSameAccountScope(a: SessionSnapshot, b: SessionSnapshot): boolean {
+  return a.userId === b.userId && a.tenantId === b.tenantId &&
+    a.userScope === b.userScope && a.role === b.role;
 }
 export function isSameSessionSnapshot(a: SessionSnapshot, b: SessionSnapshot): boolean {
   return (
     a.token === b.token &&
-    a.userId === b.userId &&
-    a.tenantId === b.tenantId &&
-    a.userScope === b.userScope
+    isSameAccountScope(a, b)
   );
 }
 export function subscribeSessionChange(

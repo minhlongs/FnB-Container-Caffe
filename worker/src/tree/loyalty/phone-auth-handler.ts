@@ -10,7 +10,7 @@ import { resolvePilotStore, PilotStoreError } from '../../lib/pilot-store';
 import { StaffSessionError, isStaffIdentity, staffTenant, validateStaffSession, type StaffSession } from '../../lib/staff-session';
 import type { Env } from '../../types/env';
 import type { Customer } from '../../types/models';
-import { claimOtpOnce, consumeOtpChallenge, genId, releaseOtpClaim, throttle } from './helpers';
+import { claimOtpOnce, consumeOtpChallenge, genId, recordOtpFailedAttempt, releaseOtpClaim, throttle, type OtpConsumeStatus } from './helpers';
 import { getActiveCampaign } from './campaign';
 
 const log = createLogger({ route: 'loyalty' });
@@ -19,6 +19,59 @@ const STAFF_ASSIST_ROLES = new Set(['owner', 'admin', 'manager', 'supervisor', '
 const OTP_VERIFY_FAIL_MAX = 5;
 const OTP_VERIFY_FAIL_TTL_SECONDS = 300;
 const campaignBonusLocks = new Map<string, Promise<void>>();
+
+function isErasedCustomerRecord(
+  row: { name?: unknown; phone?: unknown; anonymized_at?: unknown; is_active?: unknown } | null | undefined,
+): boolean {
+  if (!row) return false;
+  if (row.is_active === 0 || row.is_active === false) return true;
+  if (typeof row.anonymized_at === 'string' ? row.anonymized_at.trim() !== '' : Boolean(row.anonymized_at)) {
+    return true;
+  }
+  const name = typeof row.name === 'string' ? row.name.trim() : '';
+  if (name === '[ERASED]') return true;
+  const phone = typeof row.phone === 'string' ? row.phone.trim().toLowerCase() : '';
+  if (phone.startsWith('erased_')) return true;
+  return false;
+}
+
+async function isCustomerErasedInDb(
+  db: Env['AURA_DB'] | undefined,
+  customerId: string,
+  row?: { name?: unknown; phone?: unknown; anonymized_at?: unknown } | null,
+): Promise<boolean> {
+  if (isErasedCustomerRecord(row)) return true;
+  if (!db?.prepare || !customerId) return false;
+
+  const custRow = await db
+    .prepare('SELECT id, name, phone, anonymized_at FROM customers WHERE id = ? LIMIT 1')
+    .bind(customerId)
+    .first<{ id?: string | null; name?: string | null; phone?: string | null; anonymized_at?: string | null }>()
+    .catch(() => null);
+  if (custRow && (!custRow.id || String(custRow.id) === customerId) && isErasedCustomerRecord(custRow)) {
+    return true;
+  }
+
+  const userRow = await db
+    .prepare('SELECT id, is_active, name, phone FROM users WHERE id = ? LIMIT 1')
+    .bind(customerId)
+    .first<{ id?: string | null; is_active?: number | boolean | null; name?: string | null; phone?: string | null }>()
+    .catch(() => null);
+  if (userRow && (!userRow.id || String(userRow.id) === customerId) && isErasedCustomerRecord(userRow)) {
+    return true;
+  }
+
+  const eraseEvent = await db
+    .prepare("SELECT event_type FROM customer_events WHERE customer_id = ? AND event_type = 'CustomerDataErased' LIMIT 1")
+    .bind(customerId)
+    .first<{ event_type?: string | null }>()
+    .catch(() => null);
+  if (eraseEvent?.event_type === 'CustomerDataErased') {
+    return true;
+  }
+
+  return false;
+}
 
 async function withCampaignBonusLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = campaignBonusLocks.get(key) ?? Promise.resolve();
@@ -37,6 +90,75 @@ async function withCampaignBonusLock<T>(key: string, fn: () => Promise<T>): Prom
       campaignBonusLocks.delete(key);
     }
   }
+}
+
+/**
+ * D1 is the single-use authority for OTPs. When no D1 binding exists at all the
+ * in-process claim is the only available guard; once D1 is bound, only an
+ * atomic `consumed` result may verify a code and every other outcome rejects.
+ */
+async function consumeOtpAuthority(
+  db: Env['AURA_DB'] | undefined,
+  challengeKey: string,
+  code: string,
+  tenantId: string,
+  phone: string
+): Promise<OtpConsumeStatus> {
+  if (!db?.prepare) return 'consumed';
+  const now = new Date();
+  const createdAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + 300 * 1000).toISOString();
+  // Ensure the challenge is tracked in D1 so D1 is the sole authority for
+  // single-use CAS and lockout, without overwriting an existing/consumed row.
+  try {
+    await db.prepare(
+      `CREATE TABLE IF NOT EXISTS otp_challenges (
+        challenge_key TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL DEFAULT 'default',
+        phone TEXT NOT NULL,
+        code TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        created_at TEXT NOT NULL
+      )`
+    ).run();
+    await db.prepare(
+      `INSERT OR IGNORE INTO otp_challenges (challenge_key, tenant_id, phone, code, attempts, expires_at, consumed_at, created_at)
+       VALUES (?, ?, ?, ?, 0, ?, NULL, ?)`
+    ).bind(challengeKey, tenantId, phone, code, expiresAt, createdAt).run();
+  } catch {
+    // If table does not exist in a minimal mock, consumeOtpChallenge handles it
+  }
+  return consumeOtpChallenge(db, challengeKey, code);
+}
+
+async function rollbackOtpConsumption(
+  db: Env['AURA_DB'] | undefined,
+  challengeKey: string
+): Promise<void> {
+  if (!db?.prepare) return;
+  try {
+    await db.prepare(
+      'UPDATE otp_challenges SET consumed_at = NULL WHERE challenge_key = ?'
+    ).bind(challengeKey).run();
+  } catch {
+    // best-effort rollback
+  }
+}
+
+function otpChallengeRejection(c: Context<{ Bindings: Env }>, status: OtpConsumeStatus) {
+  if (status === 'unavailable') {
+    return c.json({ success: false, code: 'AUTH_STATE_UNAVAILABLE', error: 'Dịch vụ xác thực tạm thời gián đoạn' }, 503);
+  }
+  if (status === 'locked') {
+    return c.json({
+      success: false,
+      code: 'OTP_RATE_LIMITED',
+      error: 'Quá nhiều lần nhập sai mã OTP. Vui lòng yêu cầu mã mới.',
+    }, 429);
+  }
+  return c.json({ success: false, code: 'OTP_INVALID', error: 'Mã OTP không hợp lệ hoặc đã được sử dụng.' }, 401);
 }
 
 // Hono's executionCtx getter throws when no ExecutionContext exists (e.g.
@@ -62,6 +184,9 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
     }
     const validated = parsed.data;
     const phone = validated.phone.replace(/\s+/g, '');
+    if (phone.toLowerCase().startsWith('erased_')) {
+      return c.json({ success: false, code: 'SESSION_REVOKED', error: 'Tài khoản đã bị xóa hoặc vô hiệu hóa' }, 401);
+    }
     const dob = validated.dob || null;
     const zalo = (validated.zalo || '').replace(/\s+/g, '') || null;
     const source = validated.source || 'unknown';
@@ -161,10 +286,10 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
               meta = null;
               hadCrossTenantCustomer = true;
             } else {
-              return c.json({ success: false, error: 'Tài khoản thuộc cửa hàng khác' }, 403);
+              return c.json({ success: false, error: 'Cần xác thực OTP để tiếp tục', requiresOtp: true }, 401);
             }
           } else if (resolvedTenant !== tenantId) {
-            return c.json({ success: false, error: 'Tài khoản thuộc cửa hàng khác' }, 403);
+            return c.json({ success: false, error: 'Cần xác thực OTP để tiếp tục', requiresOtp: true }, 401);
           } else {
             customer = tenantCustomer;
             meta = { tenant_id: tenantId, verified_at: tenantCustomer.verified_at ?? null };
@@ -175,6 +300,9 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
 
     let customerVerifiedNow = false;
     if (customer) {
+      if (await isCustomerErasedInDb(db, customer.id, customer)) {
+        return c.json({ success: false, code: 'SESSION_REVOKED', error: 'Tài khoản đã bị xóa hoặc vô hiệu hóa' }, 401);
+      }
       const authHeader = c.req.header?.('Authorization');
       const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
       const requiresProof =
@@ -220,23 +348,32 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
             ((verifiedPayload.tenantId && String(verifiedPayload.tenantId).trim()) || 'default') === tenantId
           ) {
             let versionValid = true;
+            let storedVersion = 1;
+            let hasVersionRecord = false;
+            const lookupEmail = verifiedPayload.email || customer.email;
+            const lookupId = verifiedPayload.id || customer.id;
             if (c.env.AUTH_KV?.get) {
-              let storedVersion = 1;
-              let hasVersionRecord = false;
-              const lookupEmail = verifiedPayload.email || customer.email;
               if (lookupEmail) {
                 const rawUser = await c.env.AUTH_KV.get(`user:${lookupEmail}`).catch(() => null);
                 if (rawUser) {
                   hasVersionRecord = true;
                   try {
-                    const parsed = JSON.parse(rawUser) as { auth_version?: number };
+                    const parsed = JSON.parse(rawUser) as {
+                      auth_version?: number;
+                      is_active?: number | boolean;
+                      anonymized_at?: string | null;
+                      name?: string | null;
+                      phone?: string | null;
+                    };
+                    if (isErasedCustomerRecord(parsed)) {
+                      versionValid = false;
+                    }
                     storedVersion = Math.max(storedVersion, Number(parsed.auth_version || 1));
                   } catch {
                     // Ignore malformed KV record
                   }
                 }
               }
-              const lookupId = verifiedPayload.id || customer.id;
               if (lookupId) {
                 const rawVer = await c.env.AUTH_KV.get(`cust_auth_ver:${lookupId}`).catch(() => null);
                 if (rawVer) {
@@ -247,9 +384,37 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
                   }
                 }
               }
-              if (hasVersionRecord && storedVersion !== Number(verifiedPayload.authVersion || 1)) {
+            }
+            if (lookupId && db && typeof db.prepare === 'function') {
+              if (await isCustomerErasedInDb(db, lookupId)) {
                 versionValid = false;
               }
+              const dbCustVer = await db
+                .prepare('SELECT auth_version FROM customers WHERE id = ? LIMIT 1')
+                .bind(lookupId)
+                .first<{ auth_version?: number | null }>()
+                .catch(() => null);
+              if (dbCustVer && Number.isFinite(Number(dbCustVer.auth_version)) && Number(dbCustVer.auth_version) > 0) {
+                hasVersionRecord = true;
+                storedVersion = Math.max(storedVersion, Number(dbCustVer.auth_version));
+              }
+              const dbUserVer = await db
+                .prepare('SELECT id, auth_version, is_active, name, phone FROM users WHERE id = ? LIMIT 1')
+                .bind(lookupId)
+                .first<{ id?: string | null; auth_version?: number | null; is_active?: number | boolean | null; name?: string | null; phone?: string | null }>()
+                .catch(() => null);
+              if (dbUserVer && (!dbUserVer.id || String(dbUserVer.id) === String(lookupId))) {
+                if (isErasedCustomerRecord(dbUserVer)) {
+                  versionValid = false;
+                }
+                if (Number.isFinite(Number(dbUserVer.auth_version)) && Number(dbUserVer.auth_version) > 0) {
+                  hasVersionRecord = true;
+                  storedVersion = Math.max(storedVersion, Number(dbUserVer.auth_version));
+                }
+              }
+            }
+            if (hasVersionRecord && storedVersion !== Number(verifiedPayload.authVersion || 1)) {
+              versionValid = false;
             }
             if (versionValid && verifiedPayload.id === customer.id) {
               proofVerified = true;
@@ -264,8 +429,14 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
               const rawEmailAccount = await c.env.AUTH_KV.get(`user:${customer.email}`).catch(() => null);
               if (rawEmailAccount) {
                 try {
-                  const parsedEmailAccount = JSON.parse(rawEmailAccount) as { email_verified?: boolean };
-                  if (parsedEmailAccount.email_verified === true) {
+                  const parsedEmailAccount = JSON.parse(rawEmailAccount) as {
+                    email_verified?: boolean;
+                    is_active?: number | boolean;
+                    anonymized_at?: string | null;
+                    name?: string | null;
+                    phone?: string | null;
+                  };
+                  if (parsedEmailAccount.email_verified === true && !isErasedCustomerRecord(parsedEmailAccount)) {
                     proofVerified = true;
                   }
                 } catch {
@@ -305,12 +476,26 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
             }
             if (storedOtp && timingSafeEqualString(storedOtp, submittedOtp)) {
               const claimedInMemory = claimOtpOnce(c.env.AUTH_KV, tenantOtpKey, storedOtp);
+              if (!claimedInMemory) {
+                return c.json({
+                  success: false,
+                  code: 'PHONE_VERIFICATION_REQUIRED',
+                  error: 'Mã OTP đã được sử dụng. Vui lòng yêu cầu mã mới nếu cần đăng nhập lại.',
+                }, 403);
+              }
               if (claimedInMemory) {
                 if (tenantId === 'default') {
                   claimOtpOnce(c.env.AUTH_KV, legacyOtpKey, storedOtp);
                 }
-                const d1Status = await consumeOtpChallenge(db, tenantOtpKey, storedOtp);
-                if (d1Status !== 'already_consumed') {
+                const d1Status = await consumeOtpAuthority(db, tenantOtpKey, storedOtp, tenantId, phone);
+                if (d1Status !== 'consumed') {
+                  releaseOtpClaim(c.env.AUTH_KV, tenantOtpKey, storedOtp);
+                  if (tenantId === 'default') {
+                    releaseOtpClaim(c.env.AUTH_KV, legacyOtpKey, storedOtp);
+                  }
+                  return otpChallengeRejection(c, d1Status);
+                }
+                {
                   try {
                     await c.env.AUTH_KV.delete?.(tenantOtpKey);
                     if (tenantId === 'default') {
@@ -318,6 +503,7 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
                     }
                     await c.env.AUTH_KV.delete?.(failRateKey);
                   } catch {
+                    await rollbackOtpConsumption(db, tenantOtpKey);
                     releaseOtpClaim(c.env.AUTH_KV, tenantOtpKey, storedOtp);
                     if (tenantId === 'default') {
                       releaseOtpClaim(c.env.AUTH_KV, legacyOtpKey, storedOtp);
@@ -331,6 +517,9 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
             }
           }
           if (!proofVerified) {
+            if (submittedOtp.length > 0) {
+              await recordOtpFailedAttempt(db, `phone_otp:${tenantId}:${phone}`);
+            }
             try {
               await c.env.AUTH_KV.put?.(failRateKey, String(failedAttempts + 1), {
                 expirationTtl: OTP_VERIFY_FAIL_TTL_SECONDS,
@@ -436,8 +625,15 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
             if (tenantId === 'default') {
               claimOtpOnce(c.env.AUTH_KV, legacyOtpKey, storedOtp);
             }
-            const d1Status = await consumeOtpChallenge(db, tenantOtpKey, storedOtp);
-            if (d1Status !== 'already_consumed') {
+            const d1Status = await consumeOtpAuthority(db, tenantOtpKey, storedOtp, tenantId, phone);
+            if (d1Status !== 'consumed') {
+              releaseOtpClaim(c.env.AUTH_KV, tenantOtpKey, storedOtp);
+              if (tenantId === 'default') {
+                releaseOtpClaim(c.env.AUTH_KV, legacyOtpKey, storedOtp);
+              }
+              return otpChallengeRejection(c, d1Status);
+            }
+            {
               try {
                 await c.env.AUTH_KV.delete?.(tenantOtpKey);
                 if (tenantId === 'default') {
@@ -445,6 +641,7 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
                 }
                 await c.env.AUTH_KV.delete?.(failRateKey);
               } catch {
+                await rollbackOtpConsumption(db, tenantOtpKey);
                 releaseOtpClaim(c.env.AUTH_KV, tenantOtpKey, storedOtp);
                 if (tenantId === 'default') {
                   releaseOtpClaim(c.env.AUTH_KV, legacyOtpKey, storedOtp);
@@ -456,6 +653,7 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
           }
         }
         if (!newCustomerVerified) {
+          await recordOtpFailedAttempt(db, tenantOtpKey);
           try {
             await c.env.AUTH_KV.put?.(failRateKey, String(failedAttempts + 1), {
               expirationTtl: OTP_VERIFY_FAIL_TTL_SECONDS,
@@ -561,38 +759,128 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
                   const candidateBonus = campaign.signup_bonus_vnd;
                   const bonusExpiresAt = new Date(Date.now() + 90 * 86400000).toISOString();
                   const auditMeta = JSON.stringify({ campaign: campaign.code, position: currentCount + 1, cap: campaign.signup_bonus_cap });
+                  // Enforce campaign cap atomically inside D1 batch so concurrent workers cannot exceed signup_bonus_cap.
+                  let batchResults: unknown[] = [];
                   try {
-                    await db.batch([
+                    batchResults = await db.batch([
                       db.prepare(
-                        'INSERT INTO cashback_transactions (id, wallet_id, customer_id, order_id, type, amount, balance_after, expires_at, campaign_id, description, tenant_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-                      ).bind(genId('cbt_'), wid, id, null, 'bonus', candidateBonus, candidateBonus, bonusExpiresAt, campaign.id, `Quà khai trương — ${campaign.name}`, tenantId, now),
-                      db.prepare('UPDATE cashback_wallets SET balance = ?, total_earned = total_earned + ?, updated_at = ? WHERE id = ?').bind(candidateBonus, candidateBonus, now, wid),
-                      db.prepare('INSERT INTO signup_bonus_log (customer_id, campaign_id, bonus_vnd, tenant_id, granted_at) VALUES (?, ?, ?, ?, ?)').bind(id, campaign.id, candidateBonus, tenantId, now),
-                      db.prepare('INSERT INTO loyalty_audit_log (customer_id, action, amount_vnd, metadata, tenant_id, created_at) VALUES (?, ?, ?, ?, ?, ?)').bind(id, 'signup_bonus', candidateBonus, auditMeta, tenantId, now)
+                        `INSERT INTO signup_bonus_log (customer_id, campaign_id, bonus_vnd, tenant_id, granted_at)
+                         SELECT ?, ?, ?, ?, ?
+                         WHERE NOT EXISTS (
+                           SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ?
+                         )
+                         AND (
+                           ? IS NULL OR (
+                             SELECT COUNT(*) FROM signup_bonus_log
+                             WHERE campaign_id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
+                           ) < ?
+                         )`
+                      ).bind(id, campaign.id, candidateBonus, tenantId, now, id, campaign.id, numericCap, campaign.id, tenantId, numericCap),
+                      db.prepare(
+                        `INSERT INTO cashback_transactions (id, wallet_id, customer_id, order_id, type, amount, balance_after, expires_at, campaign_id, description, tenant_id, created_at)
+                         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                         WHERE EXISTS (
+                           SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ? AND granted_at = ?
+                         )`
+                      ).bind(genId('cbt_'), wid, id, null, 'bonus', candidateBonus, candidateBonus, bonusExpiresAt, campaign.id, `Quà khai trương — ${campaign.name}`, tenantId, now, id, campaign.id, now),
+                      db.prepare(
+                        `UPDATE cashback_wallets
+                         SET balance = balance + ?, total_earned = total_earned + ?, updated_at = ?
+                         WHERE id = ? AND EXISTS (
+                           SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ? AND granted_at = ?
+                         )`
+                      ).bind(candidateBonus, candidateBonus, now, wid, id, campaign.id, now),
+                      db.prepare(
+                        `INSERT INTO loyalty_audit_log (customer_id, action, amount_vnd, metadata, tenant_id, created_at)
+                         SELECT ?, ?, ?, ?, ?, ?
+                         WHERE EXISTS (
+                           SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ? AND granted_at = ?
+                         )`
+                      ).bind(id, 'signup_bonus', candidateBonus, auditMeta, tenantId, now, id, campaign.id, now),
                     ]);
                   } catch {
                     try {
-                      await db.batch([
+                      batchResults = await db.batch([
                         db.prepare(
-                          'INSERT INTO cashback_transactions (id, wallet_id, customer_id, order_id, type, amount, balance_after, expires_at, campaign_id, description, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-                        ).bind(genId('cbt_'), wid, id, null, 'bonus', candidateBonus, candidateBonus, bonusExpiresAt, campaign.id, `Quà khai trương — ${campaign.name}`, now),
-                        db.prepare('UPDATE cashback_wallets SET balance = ?, total_earned = total_earned + ?, updated_at = ? WHERE id = ?').bind(candidateBonus, candidateBonus, now, wid),
-                        db.prepare('INSERT INTO signup_bonus_log (customer_id, campaign_id, bonus_vnd, granted_at) VALUES (?, ?, ?, ?)').bind(id, campaign.id, candidateBonus, now),
-                        db.prepare('INSERT INTO loyalty_audit_log (customer_id, action, amount_vnd, metadata, created_at) VALUES (?, ?, ?, ?, ?)').bind(id, 'signup_bonus', candidateBonus, auditMeta, now)
+                          `INSERT INTO signup_bonus_log (customer_id, campaign_id, bonus_vnd, granted_at)
+                           SELECT ?, ?, ?, ?
+                           WHERE NOT EXISTS (
+                             SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ?
+                           )
+                           AND (
+                             ? IS NULL OR (
+                               SELECT COUNT(*) FROM signup_bonus_log WHERE campaign_id = ?
+                             ) < ?
+                           )`
+                        ).bind(id, campaign.id, candidateBonus, now, id, campaign.id, numericCap, campaign.id, numericCap),
+                        db.prepare(
+                          `INSERT INTO cashback_transactions (id, wallet_id, customer_id, order_id, type, amount, balance_after, expires_at, campaign_id, description, created_at)
+                           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                           WHERE EXISTS (
+                             SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ? AND granted_at = ?
+                           )`
+                        ).bind(genId('cbt_'), wid, id, null, 'bonus', candidateBonus, candidateBonus, bonusExpiresAt, campaign.id, `Quà khai trương — ${campaign.name}`, now, id, campaign.id, now),
+                        db.prepare(
+                          `UPDATE cashback_wallets
+                           SET balance = balance + ?, total_earned = total_earned + ?, updated_at = ?
+                           WHERE id = ? AND EXISTS (
+                             SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ? AND granted_at = ?
+                           )`
+                        ).bind(candidateBonus, candidateBonus, now, wid, id, campaign.id, now),
+                        db.prepare(
+                          `INSERT INTO loyalty_audit_log (customer_id, action, amount_vnd, metadata, created_at)
+                           SELECT ?, ?, ?, ?, ?
+                           WHERE EXISTS (
+                             SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ? AND granted_at = ?
+                           )`
+                        ).bind(id, 'signup_bonus', candidateBonus, auditMeta, now, id, campaign.id, now),
                       ]);
                     } catch {
-                      await db.batch([
+                      batchResults = await db.batch([
                         db.prepare(
-                          'INSERT INTO cashback_transactions (id, wallet_id, customer_id, order_id, type, amount, balance_after, expires_at, campaign_id, description, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
-                        ).bind(genId('cbt_'), wid, id, null, 'bonus', candidateBonus, candidateBonus, bonusExpiresAt, campaign.id, `Quà khai trương — ${campaign.name}`, now),
-                        db.prepare('UPDATE cashback_wallets SET balance = ?, total_earned = total_earned + ?, updated_at = ? WHERE id = ?').bind(candidateBonus, candidateBonus, now, wid),
-                        db.prepare('INSERT INTO signup_bonus_log (customer_id, campaign_id, amount_vnd, granted_at) VALUES (?, ?, ?, ?)').bind(id, campaign.id, candidateBonus, now),
-                        db.prepare('INSERT INTO loyalty_audit_log (customer_id, event_type, amount_vnd, metadata, created_at) VALUES (?, ?, ?, ?, ?)').bind(id, 'signup_bonus', candidateBonus, auditMeta, now)
+                          `INSERT INTO signup_bonus_log (customer_id, campaign_id, amount_vnd, granted_at)
+                           SELECT ?, ?, ?, ?
+                           WHERE NOT EXISTS (
+                             SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ?
+                           )
+                           AND (
+                             ? IS NULL OR (
+                               SELECT COUNT(*) FROM signup_bonus_log WHERE campaign_id = ?
+                             ) < ?
+                           )`
+                        ).bind(id, campaign.id, candidateBonus, now, id, campaign.id, numericCap, campaign.id, numericCap),
+                        db.prepare(
+                          `INSERT INTO cashback_transactions (id, wallet_id, customer_id, order_id, type, amount, balance_after, expires_at, campaign_id, description, created_at)
+                           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                           WHERE EXISTS (
+                             SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ? AND granted_at = ?
+                           )`
+                        ).bind(genId('cbt_'), wid, id, null, 'bonus', candidateBonus, candidateBonus, bonusExpiresAt, campaign.id, `Quà khai trương — ${campaign.name}`, now, id, campaign.id, now),
+                        db.prepare(
+                          `UPDATE cashback_wallets
+                           SET balance = balance + ?, total_earned = total_earned + ?, updated_at = ?
+                           WHERE id = ? AND EXISTS (
+                             SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ? AND granted_at = ?
+                           )`
+                        ).bind(candidateBonus, candidateBonus, now, wid, id, campaign.id, now),
+                        db.prepare(
+                          `INSERT INTO loyalty_audit_log (customer_id, event_type, amount_vnd, metadata, created_at)
+                           SELECT ?, ?, ?, ?, ?
+                           WHERE EXISTS (
+                             SELECT 1 FROM signup_bonus_log WHERE customer_id = ? AND campaign_id = ? AND granted_at = ?
+                           )`
+                        ).bind(id, 'signup_bonus', candidateBonus, auditMeta, now, id, campaign.id, now),
                       ]);
                     }
                   }
-                  bonusGranted = candidateBonus;
-                  bonusMessage = `🚀 Bạn được tặng ${bonusGranted.toLocaleString('vi-VN')}đ vào ví khai trương AURA!`;
+                  const claimMeta = Array.isArray(batchResults)
+                    ? (batchResults[0] as { meta?: { changes?: number } } | undefined)?.meta
+                    : undefined;
+                  const bonusClaimed = claimMeta?.changes === undefined ? true : Number(claimMeta.changes) > 0;
+                  if (bonusClaimed) {
+                    bonusGranted = candidateBonus;
+                    bonusMessage = `🚀 Bạn được tặng ${bonusGranted.toLocaleString('vi-VN')}đ vào ví khai trương AURA!`;
+                  }
                 }
               });
             }
@@ -645,6 +933,20 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
     }
 
     let customerAuthVersion = 1;
+    if (c.env.AURA_DB?.prepare) {
+      try {
+        const verRow = await c.env.AURA_DB
+          .prepare('SELECT auth_version FROM customers WHERE id = ? LIMIT 1')
+          .bind(customer.id)
+          .first<{ auth_version?: number | null }>();
+        const d1Ver = Number(verRow?.auth_version);
+        if (Number.isFinite(d1Ver) && d1Ver > 0) {
+          customerAuthVersion = Math.max(customerAuthVersion, d1Ver);
+        }
+      } catch {
+        // Optional auth_version column in legacy test schemas
+      }
+    }
     if (c.env.AUTH_KV?.get) {
       try {
         if (customer.email) {
@@ -661,8 +963,11 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
             customerAuthVersion = Math.max(customerAuthVersion, parsedVer);
           }
         }
+        if (customerAuthVersion > 1 && c.env.AUTH_KV.put) {
+          await c.env.AUTH_KV.put(`cust_auth_ver:${customer.id}`, String(customerAuthVersion)).catch(() => {});
+        }
       } catch {
-        // Fallback to authVersion 1 if KV read fails
+        // Fallback to D1-derived authVersion if KV read fails
       }
     }
 
@@ -687,6 +992,8 @@ export async function handlePhoneAuth(c: Context<{ Bindings: Env }>) {
         tenantId,
         authVersion: customerAuthVersion,
         phoneVerified: isPhoneVerified,
+        ...(c.env.JWT_AUDIENCE ? { aud: c.env.JWT_AUDIENCE } : {}),
+        ...(c.env.JWT_ISSUER ? { iss: c.env.JWT_ISSUER } : {}),
       },
       c.env.JWT_SECRET,
       c.env.JWT_EXPIRY_SECONDS

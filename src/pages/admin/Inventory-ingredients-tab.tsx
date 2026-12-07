@@ -9,6 +9,24 @@ interface InventoryIngredientsTabProps {
   onOpenMovement: (item: IngredientItem) => void;
 }
 
+const CATEGORY_LABELS: Record<string, string> = {
+  raw_materials: 'Nguyên liệu thô',
+  packaging: 'Bao bì',
+  dairy: 'Sữa & Kem',
+  coffee: 'Cà phê',
+  tea: 'Trà',
+  syrup: 'Syrup & Sốt',
+  consumables: 'Vật tư tiêu hao',
+  beverage: 'Đồ uống',
+  pastry: 'Bánh ngọt',
+};
+
+function formatCategoryLabel(cat: string): string {
+  const key = cat.trim().toLowerCase();
+  if (CATEGORY_LABELS[key]) return CATEGORY_LABELS[key];
+  return cat.replace(/_/g, ' ');
+}
+
 export function InventoryIngredientsTab({
   ingredients,
   loading,
@@ -47,7 +65,7 @@ export function InventoryIngredientsTab({
             placeholder="Tìm theo tên nguyên liệu, mã SKU..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="w-full pl-9 pr-4 py-2 rounded-xl bg-white/5 border border-[var(--glass-border)] text-xs text-[var(--aura-text-primary)] placeholder-[var(--aura-text-muted)] focus:outline-none focus:border-[var(--aura-accent,#c9d6df)]"
+            className="w-full pl-9 pr-4 py-2 rounded-xl bg-white/5 border border-[var(--glass-border)] text-xs text-[var(--aura-text-primary)] placeholder-[var(--aura-text-muted)] focus:outline-none focus:border-[var(--aura-primary,#b8c7e2)]"
           />
         </div>
 
@@ -74,7 +92,7 @@ export function InventoryIngredientsTab({
                   : 'bg-white/5 text-[var(--aura-text-muted)] hover:bg-white/10'
               }`}
             >
-              {cat}
+              {formatCategoryLabel(cat)}
             </button>
           ))}
         </div>
@@ -124,7 +142,7 @@ export function InventoryIngredientsTab({
                       </td>
                       <td className="py-3 px-4 font-medium">{item.name}</td>
                       <td className="py-3 px-4 capitalize text-[var(--aura-text-muted)]">
-                        {item.category || 'Mặc định'}
+                        {item.category ? formatCategoryLabel(item.category) : 'Mặc định'}
                       </td>
                       <td className="py-3 px-4 text-right font-bold font-mono">
                         {item.current_stock.toLocaleString()} {item.unit}
@@ -137,15 +155,15 @@ export function InventoryIngredientsTab({
                       </td>
                       <td className="py-3 px-4 text-center">
                         {isOutOfStock ? (
-                          <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-rose-500/20 text-rose-300">
+                          <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--aura-error,#ffb4ab)]/20 text-[var(--aura-error,#ffb4ab)]">
                             Hết hàng
                           </span>
                         ) : isLowStock ? (
-                          <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-300">
+                          <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--aura-tertiary,#efbd8a)]/20 text-[var(--aura-tertiary,#efbd8a)]">
                             Sắp hết
                           </span>
                         ) : (
-                          <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-300">
+                          <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[var(--aura-secondary,#c6c6c7)]/20 text-[var(--aura-secondary,#c6c6c7)]">
                             Đủ hàng
                           </span>
                         )}

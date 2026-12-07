@@ -15,6 +15,35 @@ status: stable
 
 ---
 
+## POS checkout recovery & migration integrity — 2026-12-06
+
+**Status:** Implemented and locally verified on `feat/inventory-integrity-wip`; repository rerun after D1 CLI hardening: 637 files/6,511 tests; final Worker-specific suite: 336 files/3,730 tests. Final lint/typecheck/migration lint/build all pass. POS/migration independent re-review: zero remaining confirmed findings; D1 CLI review tracked separately. Not deployed.
+
+- POS P0: accepted-order/cart separation, per-operator pending PayOS recovery, stable draft idempotency, synchronous checkout/retry/cancel locks, and server-state reconciliation without clearing the next cart.
+- POS validation/receipts: repeated invalid-field focus, delivery validation, and consistent shipping/cashback/minimum PayOS remainder calculations.
+- Migration integrity: real populated SQLite forward/down/forward coverage, dependency/schema-drift guards, preserved rollback constraints and sequences, safe runtime resume and ERPNext text-ID compatibility.
+- D1 operational tooling: explicit mode/database, strict argument rejection, local-only exports without Time Travel, private unique backup directories and exact mode/target SQL-import confirmation implemented locally. Offline command-capture tests are the acceptance boundary; live recovery, scheduling and encrypted artifact retention are not established by this change.
+- **Release blockers:** `npm run verify:gates` remains fail-closed on the historical Worker migration inventory (43 missing down files; conservative hazards on all 26 existing downs) and 6 absent staging environment variables. Guarded SQLite roundtrip tests do not establish whole-history rollback readiness or remote D1 compatibility.
+- **External gates deferred:** Cash-drawer device integration and witnessed shop UAT; remote D1 staging/production migration and deployment require explicit authorization. No commit, push or merge performed.
+
+---
+
+## Financial integrity & issues remediation — 2026-11-22
+
+**Status:** Deployed to production (`main` `37e9b80b`, PR `#106` merged, PRs `#103`/`#105` closed, issues `#79`, `#82`, `#90`–`#102` closed, post-merge CI `44981478525` green).
+
+- Atomic manual-refund settlement, tenant-wide historical transfer readiness, durable transfer-keyed loyalty reversal, late partial-refund net-entitlement accrual coordination, atomic reward redemption, tenant-scoped voucher summary/listing, and transactional COD shift cutoff all implemented and independently code-reviewed (zero findings).
+- Verified pre-merge quality gates: `npm run lint` (0 errors), `npm run lint:migrations` (92 forward / 22 down), `npm run check:contrast` (11/11 WCAG AA), `node scripts/check-discovery-surfaces.mjs` (10/10), `npm run typecheck:all` (0 errors), `TZ=UTC npm run test:ci -- --maxWorkers=2` (**620/620 files, 6,248/6,248 tests passed**, 75.69% stmts / 66.31% branches / 68.57% funcs / 77.51% lines), `node scripts/local-payment-flow/run.mjs --api-only` (**59/59 passed**), `npm run build` (PASS), and Playwright `store-operations-go-live.spec.ts` (**2/2 passed**).
+- **Production rollout (2026-11-22):**
+  - Pre-migration D1 backup exported + PITR bookmark `000059c0-00000000-0000512b-9dd4c58205638e4ea6dfab6a505bf078`.
+  - Forward migrations applied in order (`fnb-caffe-db`): `20261119_02_saas_commercial_v3.sql`, `20261121_01_refund_manual_transfer_ledger.sql`, `20261121_02_cash_payment_attribution.sql`, `20261121_03_refund_atomicity_and_loyalty_work.sql`.
+  - Cloudflare Worker `aura-space-worker`: uploaded `44babe91-1e5f-42fd-b3cb-a6590b0c74fb` (`37e9b80b`), verified 10% canary (`4ee2026f@90`), promoted to 100%.
+  - Cloudflare Pages `fnb-caffe-container` (`https://auraspace.cafe`): deployed `32a30b2e-f0f8-41f7-907e-1fe8f4b5608e` (`37e9b80b`).
+  - Live read-only HTTP + Chrome smoke passed across `/`, `/menu`, `/order`, `/checkout`, `/loyalty`, `/tv-menu`, `/admin/login`, `/kds`, `/api/health`, `/api/version`, `/api/menu`, `/api/tables`, and `SAAS_PAYOS_*` fail-closed `503` guard (0 page errors, 0 server errors).
+- **Remaining operational gates:** Witnessed shop UAT at Aura Café and explicit operator attestation in `refund_tenant_readiness` for `'default'` (currently fail-closed with 0 rows); SaaS commercial secrets (`TENANT_SECRETS_KEY`, dedicated `SAAS_PAYOS_*`) and wildcard DNS (`*.auraspace.cafe`) deferred until SaaS activation phase.
+
+---
+
 ## Historical Milestones
 
 ### v1.0.0 — Initial Launch (March 10, 2026)
@@ -234,6 +263,31 @@ status: stable
   - `inventory-types.ts`, `Inventory.tsx`, `Inventory-stats-cards.tsx`, `Inventory-ingredients-tab.tsx`, `Inventory-movement-modal.tsx`, `Inventory-movements-tab.tsx`, `Inventory-suppliers-tab.tsx`, `Inventory-forecast-tab.tsx`
 - ✅ Mounted `/admin/inventory` in `src/routes/admin-routes.tsx` and navigation item in `StitchAdminTerminalNew-constants.ts`
 - ✅ Dedicated integration test suite (`admin-reports-revenue.test.ts` & `Inventory.test.tsx` — 9/9 PASS; monorepo suite 3,640 PASS)
+
+---
+
+### Phase 8: SaaS Commercial v3 & v3.1 Activation, Payments & Lifecycle Telemetry (2026-11-19)
+
+**Status:** 🟢 LOCAL VERIFIED (`feat/saas-v3-1-activation-payment-telemetry`) — lint, all-project typecheck, frontend build, Worker dry-run, and serial CI coverage run passed (588 files / 5,826 tests; targeted SaaS v3.1 + VietQR: 19 tests). Final read-only review reported no open findings in the inspected scope. Production rollout, Cloudflare secrets, remote D1 migration (`20261119_02_saas_commercial_v3.sql`), and closing GitHub issues `#79`/`#82` have **not** run and require explicit confirmation.
+
+**Bounded Local Deliverables (v3.1):**
+- ✅ Worker environment parity (`worker/wrangler.toml` `[vars]` `SAAS_PLATFORM_DOMAIN` / `FE_BASE_URL`) and production Worker URL sync in `README.md`
+- ✅ Storefront `/s/:slug` payment isolation (`worker/src/routes/saas-commercial.ts`, `src/lib/vietqr.ts`, `src/pages/saas/storefront.tsx`, `src/pages/saas/storefront-payment-card.tsx`): public VietQR metadata + `hasPayos` flag, clean unauthenticated guest `fetch` with `X-Order-Token` (`POST /api/payment/create-link`), and VietQR QuickLink fallback
+- ✅ HQ SaaS control (`worker/src/routes/hq-saas.ts`, `src/pages/admin/HqSaasAdmin.tsx`, `src/pages/admin/hq-saas-telemetry-panels.tsx`): `rawStatus === 'suspended'` unsuspend fix, 7-day activation funnel (`>=5` available products & `>=3` orders in days `0..7`), `utmBreakdown` / UTM filters, and `GET /api/hq/saas/audit-logs`
+- ✅ 5-minute lifecycle & dunning cron (`worker/src/lib/saas-lifecycle-cron.ts`, `worker/src/scheduled.ts`): expires `>=24h` stale `pending` `tenant_invoices` / `saas_billing_transactions` and sends retryable Telegram alerts (24h unactivated nudge, Trial D-3/D-1, Grace D-1) via deterministic `saas_audit_logs.id` claims
+- ✅ Audit & migration hygiene: `audit_logs` CSV export column alignment (`worker/src/routes/reports-handlers/export-handlers.ts`, `worker/src/routes/analytics-handlers/export-handlers.ts`) and fail-fast `break` on remote failure in `worker/scripts/apply-migrations.sh`
+
+**Pending Production Gate & Deferred Scope:**
+- ⏳ Explicit user confirmation required before setting CF secrets (`TENANT_SECRETS_KEY`, `SAAS_PAYOS_*`), applying `20261119_02_saas_commercial_v3.sql` remotely, rolling out Worker/Pages, and closing `#79`/`#82` (see `docs/saas-commercial-go-live-checklist.md`)
+- ⏳ Deferred to v3.2: custom-domain root SPA routing and dynamic custom-domain CORS
+
+### SaaS v3.1.1 — Pilot Readiness (2026-11-20)
+
+**Status:** Implemented locally on `feat/saas-v3-1-1-pilot-readiness`; not released.
+
+- Permanent tenant storefront QR codes, isolated PayOS cancellation, and protection against disabling the last login-capable owner.
+- Tenant storefront branding and payment-return verification, SaaS admin setup, and crawler rules and KDS contrast fixes for [#79](https://github.com/huuthongdongthap/FnB-Container-Caffe/issues/79).
+- Pilot rollout is gated on the [v3.1 PR](https://github.com/huuthongdongthap/FnB-Container-Caffe/pull/85), the [Cloudflare setup checklist](saas-commercial-go-live-checklist.md), and approval to publish v3.1.1. Keep #79 open until live verification and remaining `/order` and `/mobile/*` checks are complete.
 
 ---
 

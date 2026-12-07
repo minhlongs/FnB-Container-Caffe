@@ -8,6 +8,7 @@ import { staffSessionErrorResponse, staffTenant } from '../../lib/staff-session'
 import { createStaffIdentity } from '../../lib/staff-login-identity';
 import { authenticateRequest } from '../../lib/staff-session-auth';
 import type { Env } from '../../types/env';
+import { assertTenantResourceLimit } from '../../lib/saas-entitlement';
 import { registerStaffSchema } from '../../lib/validators';
 import { generateId, parseJSON } from './helpers';
 
@@ -27,7 +28,8 @@ export async function registerStaff(
       const first = parsed.error.issues[0];
       return errorResponse(first.message, 400);
     }
-    const { email, password, name, phone, role, tenant_id } = parsed.data;
+    const { email: rawEmail, password, name, phone, role, tenant_id } = parsed.data;
+    const email = rawEmail.trim().toLowerCase();
     const rawBodyObj = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     const bodyStoreOverride = String(
       tenant_id ||
@@ -78,10 +80,42 @@ export async function registerStaff(
       }
     }
 
+    const rawEffectiveTenant = isHqAdmin ? (requestedTenant || rawActorTenant) : actorTenant;
+    const effectiveTenantId =
+      !rawEffectiveTenant || rawEffectiveTenant === '*' || rawEffectiveTenant.toLowerCase() === 'hq'
+        ? resolvePilotStore(env as unknown as Env)
+        : rawEffectiveTenant;
+
     const authKV = env.AUTH_KV as import('@cloudflare/workers-types').KVNamespace | undefined;
-    const existingUser = authKV ? await authKV.get(`user:${email}`) : null;
-    if (existingUser) {
+    const db = (env as unknown as Env).AURA_DB;
+    const existingInTenantDb = db?.prepare
+      ? await db
+          .prepare("SELECT id FROM users WHERE lower(email) = lower(?) AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? LIMIT 1")
+          .bind(email, effectiveTenantId)
+          .first()
+          .catch(() => null)
+      : null;
+    const existingTenantKv = authKV
+      ? await authKV.get(`user:${effectiveTenantId}:${email}`)
+      : null;
+    if (existingInTenantDb || existingTenantKv) {
       return errorResponse('Email đã được đăng ký', 409);
+    }
+
+    if (db) {
+      const staffLimitCheck = await assertTenantResourceLimit(db, effectiveTenantId, 'staff');
+      if (!staffLimitCheck.allowed) {
+        return jsonResponse(
+          {
+            success: false,
+            code: staffLimitCheck.code,
+            error: staffLimitCheck.message,
+            limit: staffLimitCheck.limit,
+            currentUsage: staffLimitCheck.currentUsage,
+          },
+          staffLimitCheck.status || 402
+        );
+      }
     }
 
     const hashedPassword = await hashPassword(password);
@@ -90,11 +124,15 @@ export async function registerStaff(
       'manager',
       'supervisor',
       'waiter',
+      'phuc_vu',
       'staff',
       'kitchen',
       'barista',
       'chef',
+      'bep',
       'cashier',
+      'shipper',
+      'rider',
       'admin',
     ]);
     const assignedRole = allowedStaffRoles.has(normalizedRoleInput)
@@ -103,11 +141,6 @@ export async function registerStaff(
     if (assignedRole === 'admin' && session.account.role !== 'admin') {
       return errorResponse('Không đủ quyền tạo tài khoản admin', 403);
     }
-    const rawEffectiveTenant = isHqAdmin ? (requestedTenant || rawActorTenant) : actorTenant;
-    const effectiveTenantId =
-      !rawEffectiveTenant || rawEffectiveTenant === '*' || rawEffectiveTenant.toLowerCase() === 'hq'
-        ? resolvePilotStore(env as unknown as Env)
-        : rawEffectiveTenant;
     const now = new Date().toISOString();
 
     const user = {
@@ -160,7 +193,12 @@ export async function registerStaff(
       }
     }
     if (authKV) {
-      await authKV.put(`user:${email}`, JSON.stringify(user)).catch(() => {});
+      // Email identities are tenant-scoped. A global `user:${email}` key would
+      // let one tenant overwrite a staff member with the same email elsewhere.
+      await authKV.put(`user:${effectiveTenantId}:${email}`, JSON.stringify(user)).catch(() => {});
+      if (effectiveTenantId === 'default') {
+        await authKV.put(`user:${email}`, JSON.stringify(user)).catch(() => {});
+      }
       await authKV.put(`user:${user.id}`, JSON.stringify(user)).catch(() => {});
     }
 

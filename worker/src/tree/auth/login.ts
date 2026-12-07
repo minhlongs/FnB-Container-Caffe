@@ -13,6 +13,10 @@ import { parseJSON } from './helpers';
 
 const log = createLogger({ route: 'auth' });
 
+function userEmailFromLogin(loginId: string, normalizedEmail: string) {
+  return loginId.includes('@') ? loginId : normalizedEmail;
+}
+
 export async function loginUser(request: Request, env: Record<string, unknown>, ctx?: { waitUntil?: (p: Promise<unknown>) => void }) {
   try {
     const body = await parseJSON(request);
@@ -21,10 +25,12 @@ export async function loginUser(request: Request, env: Record<string, unknown>, 
       const first = parsed.error.issues[0];
       return errorResponse(first.message, 400);
     }
-    const { email, password } = parsed.data;
-
+    const { password } = parsed.data;
+    const loginId = parsed.data.email.trim();
+    const normalizedEmail = loginId.toLowerCase();
+    let canonicalEmail = userEmailFromLogin(loginId, normalizedEmail);
     const authKV = env.AUTH_KV as import('@cloudflare/workers-types').KVNamespace;
-    const emailRateKey = `rl:login:email:${email.toLowerCase()}`;
+    const emailRateKey = `rl:login:email:${normalizedEmail}`;
     let failedAttempts = 0;
     try {
       if (authKV?.get) {
@@ -45,7 +51,10 @@ export async function loginUser(request: Request, env: Record<string, unknown>, 
       }
     };
 
-    const user = await findLoginUser(env as unknown as Env, email);
+    const user = await findLoginUser(env as unknown as Env, loginId);
+    if (user?.email && String(user.email).includes('@')) {
+      canonicalEmail = String(user.email).trim();
+    }
     const failedPassword = async () => {
       await recordEmailFailure();
       const failedTenant = String(user?.tenant_id ?? '').trim();
@@ -82,7 +91,7 @@ export async function loginUser(request: Request, env: Record<string, unknown>, 
       const state = await loadStaffAccount(db, user.id);
       if (!state.ok) throw new StaffSessionError('SESSION_REVOKED');
       if (!await verifyStaffPassword(db, state.account, password, user.password)) return failedPassword();
-      const session = await issueStaffSession(env as unknown as Env, state.account, { email, sessionType: 'staff-web' });
+      const session = await issueStaffSession(env as unknown as Env, state.account, { email: normalizedEmail, sessionType: 'staff-web' });
       token = session.token;
       sessionUser = session.user;
       maxAge = session.expires_in;
@@ -91,17 +100,41 @@ export async function loginUser(request: Request, env: Record<string, unknown>, 
       user.tenant_id = state.account.tenant_id;
     } else {
       if (!await verifyPassword(password, user.password)) return failedPassword();
+      if (user.email_verified === false) {
+        return jsonResponse(
+          {
+            success: false,
+            error: 'Vui lòng xác thực email trước khi đăng nhập',
+            code: 'EMAIL_NOT_VERIFIED',
+          },
+          403
+        );
+      }
       if (!String(user.password).startsWith('pbkdf2$')) {
         user.password = await hashPassword(password);
-        await authKV.put(`user:${email}`, JSON.stringify(user));
+        await authKV.put(`user:${canonicalEmail}`, JSON.stringify(user));
       }
       let tenantId: string | undefined;
       let tier: string | undefined;
       try {
         const db = (env as unknown as Env).AURA_DB;
-        const row = await db.prepare('SELECT tenant_id FROM users WHERE id = ?').bind(user.id).first<{ tenant_id: string | null }>().catch(() => null);
-        tenantId = row?.tenant_id || undefined;
-        if (!tenantId) {
+        if (db?.prepare && user.id) {
+          const userStateRow = await db
+            .prepare('SELECT id, tenant_id, is_active, name, phone FROM users WHERE id = ?')
+            .bind(user.id)
+            .first<{ id?: string | null; tenant_id?: string | null; is_active?: number | boolean | null; name?: string | null; phone?: string | null }>()
+            .catch(() =>
+              db
+                .prepare('SELECT tenant_id FROM users WHERE id = ?')
+                .bind(user.id)
+                .first<{ id?: string | null; tenant_id?: string | null; is_active?: number | boolean | null; name?: string | null; phone?: string | null }>()
+                .catch(() => null),
+            );
+          if (userStateRow && (!userStateRow.id || String(userStateRow.id) === String(user.id))) {
+            tenantId = userStateRow.tenant_id || undefined;
+          }
+        }
+        if (!tenantId && db?.prepare) {
           const tenant = await db.prepare('SELECT id, tier FROM saas_tenants WHERE owner_user_id = ?').bind(user.id).first<{ id: string; tier: string }>().catch(() => null);
           tenantId = tenant?.id; tier = tenant?.tier;
         }
@@ -114,42 +147,44 @@ export async function loginUser(request: Request, env: Record<string, unknown>, 
         }
         const effectiveTenant = tenantId || defaultPilotTenant;
         if (db?.prepare) {
-          let existingCust: { id: string; email?: string | null; tenant_id?: string | null } | null = null;
+          let existingCust: { id: string; email?: string | null; name?: string | null; phone?: string | null; tenant_id?: string | null; anonymized_at?: string | null } | null = null;
+          let canProvisionCustomer = true;
           try {
             existingCust = await db.prepare(
-              `SELECT id, email, tenant_id FROM customers
+              `SELECT id, email, name, phone, tenant_id, anonymized_at FROM customers
                WHERE (id = ? OR lower(email) = lower(?))
                  AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
                LIMIT 1`
-            ).bind(user.id, email, effectiveTenant).first<{ id: string; email?: string | null; tenant_id?: string | null }>();
+            ).bind(user.id, normalizedEmail, effectiveTenant).first<{ id: string; email?: string | null; tenant_id?: string | null }>();
           } catch {
-            if (effectiveTenant === 'default') {
+            try {
               existingCust = await db.prepare(
                 'SELECT id, email FROM customers WHERE id = ? OR lower(email) = lower(?) LIMIT 1'
-              ).bind(user.id, email).first<{ id: string; email?: string | null; tenant_id?: string | null }>().catch(() => null);
-            }
+              ).bind(user.id, normalizedEmail).first<{ id: string; email?: string | null; tenant_id?: string | null }>().catch(() => null);
+            } catch {}
           }
           const custTenant = String(existingCust?.tenant_id || '').trim() || effectiveTenant;
           const custEmail = String(existingCust?.email || '').trim().toLowerCase();
           const canBindCust = Boolean(
             existingCust?.id &&
             custTenant === effectiveTenant &&
-            (!custEmail || custEmail === email.trim().toLowerCase())
+            (!custEmail || custEmail === normalizedEmail)
           );
           if (canBindCust && existingCust) {
             user.id = existingCust.id;
             tenantId = custTenant;
-          } else {
+          } else if (canProvisionCustomer) {
             const nowIso = new Date().toISOString();
+            const customerPhone = String(user.phone || '').trim() || null;
             try {
               await db.prepare(
                 'INSERT INTO customers (id, email, name, phone, loyalty_points, lifetime_points, loyalty_tier, tenant_id, created_at, updated_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?)'
-              ).bind(user.id, email, user.name || 'Thành viên', user.phone || '', 'bronze', effectiveTenant, nowIso, nowIso).run();
+              ).bind(user.id, normalizedEmail, user.name || 'Thành viên', user.phone || '', 'bronze', effectiveTenant, nowIso, nowIso).run();
             } catch {
               if (effectiveTenant === 'default') {
                 await db.prepare(
                   'INSERT INTO customers (id, email, name, phone, loyalty_points, loyalty_tier, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)'
-                ).bind(user.id, email, user.name || 'Thành viên', user.phone || '', 'bronze', nowIso).run().catch(() => {});
+                ).bind(user.id, normalizedEmail, user.name || 'Thành viên', user.phone || '', 'bronze', nowIso).run().catch(() => {});
               }
             }
             const walletId = `wal_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -165,10 +200,32 @@ export async function loginUser(request: Request, env: Record<string, unknown>, 
           }
         }
       } catch { /* Customer enrichment keeps its pre-existing optional contract. */ }
-      const authVersion = Number(user.auth_version || 1);
+      let d1AuthVer = 0;
+      let kvAuthVer = 0;
+      try {
+        const db = (env as unknown as Env).AURA_DB;
+        if (db?.prepare && user.id) {
+          const verRow = await db
+            .prepare('SELECT auth_version FROM customers WHERE id = ? LIMIT 1')
+            .bind(user.id)
+            .first<{ auth_version?: number | null }>()
+            .catch(() => null);
+          d1AuthVer = Number(verRow?.auth_version || 0);
+        }
+      } catch {
+        // Ignore optional D1 auth_version read failure
+      }
+      try {
+        if (authKV?.get && user.id) {
+          kvAuthVer = Number((await authKV.get(`cust_auth_ver:${user.id}`)) || 0);
+        }
+      } catch {
+        // Ignore optional KV auth_version read failure
+      }
+      const authVersion = Math.max(Number(user.auth_version || 1), d1AuthVer, kvAuthVer);
       user.auth_version = authVersion;
-      token = await generateJWT({ email, name: user.name, id: user.id, role: 'customer', tenantId, tier, sessionId: crypto.randomUUID(), authVersion, emailVerified: Boolean(user.email_verified) }, env.JWT_SECRET as string, env.JWT_EXPIRY_SECONDS as string);
-      sessionUser = { id: user.id, email: user.email, name: user.name, phone: user.phone, role: 'customer', tenantId };
+      token = await generateJWT({ email: canonicalEmail, name: user.name, id: user.id, role: 'customer', tenantId, tier, sessionId: crypto.randomUUID(), authVersion, emailVerified: Boolean(user.email_verified) }, env.JWT_SECRET as string, env.JWT_EXPIRY_SECONDS as string);
+      sessionUser = { id: user.id, email: canonicalEmail, name: user.name, phone: user.phone, role: 'customer', tenantId };
     }
 
     user.last_login = new Date().toISOString();
@@ -180,8 +237,8 @@ export async function loginUser(request: Request, env: Record<string, unknown>, 
         // Ignore transient cleanup failure
       }
     }
-    if (user.role && user.role !== 'customer') await authKV.put(`user:${email}`, JSON.stringify(user)).catch(() => {});
-    else await authKV.put(`user:${email}`, JSON.stringify(user));
+    if (user.role && user.role !== 'customer') await authKV.put(`user:${canonicalEmail}`, JSON.stringify(user)).catch(() => {});
+    else await authKV.put(`user:${canonicalEmail}`, JSON.stringify(user));
 
     const db = env.AURA_DB as import('@cloudflare/workers-types').D1Database;
     const mc = createMetricsCollector(db);

@@ -1,7 +1,7 @@
 import { createLogger } from '../../middleware/logger';
 import { resolvePilotStore } from '../../middleware/tenant';
 import { syncOrderToERPNext } from '../../tree/erpnext/sync.js';
-import { createErpnextProductClient } from '../../clients/erpnext-product-client';
+import { resolveTenantErpnextCredentials as resolveSharedErpnextCredentials } from '../../lib/erpnext-credentials';
 
 const MAX_RETRIES = 3;
 const log = createLogger({ route: 'cron:erpnext' });
@@ -53,45 +53,9 @@ async function resolveTenantErpnextCredentials(
   env: Record<string, unknown>,
   targetTenant: string,
 ): Promise<{ url: string; key: string; secret: string } | null> {
-  const erpEnv = env as { ERPNEXT_URL?: string; ERPNEXT_API_KEY?: string; ERPNEXT_API_SECRET?: string };
-  const kv = env.AUTH_KV as { get?: (_key: string) => Promise<string | null> } | undefined;
-  const normalizedTenant = !targetTenant || targetTenant === '*' ? 'default' : targetTenant.trim();
-
-  if (kv && typeof kv.get === 'function') {
-    try {
-      const [kvUrl, kvKey, kvSecret] = await Promise.all([
-        kv.get(`erpnext:${normalizedTenant}:api_url`),
-        kv.get(`erpnext:${normalizedTenant}:api_key`),
-        kv.get(`erpnext:${normalizedTenant}:api_secret`),
-      ]);
-      if (kvUrl && kvKey && kvSecret) {
-        return { url: kvUrl, key: kvKey, secret: kvSecret };
-      }
-      if (normalizedTenant === 'default') {
-        const [defUrl, defKey, defSecret] = await Promise.all([
-          kv.get('erpnext:api_url'),
-          kv.get('erpnext:api_key'),
-          kv.get('erpnext:api_secret'),
-        ]);
-        if (defUrl && defKey && defSecret) {
-          return { url: defUrl, key: defKey, secret: defSecret };
-        }
-      }
-    } catch {
-      // Fall through to env credentials check
-    }
-  }
-
-  if (normalizedTenant === 'default' || !kv || typeof kv.get !== 'function') {
-    const url = erpEnv.ERPNEXT_URL || '';
-    const key = erpEnv.ERPNEXT_API_KEY || '';
-    const secret = erpEnv.ERPNEXT_API_SECRET || '';
-    if (url && key && secret) {
-      return { url, key, secret };
-    }
-  }
-
-  return null;
+  const creds = await resolveSharedErpnextCredentials(env, targetTenant);
+  if (!creds) return null;
+  return { url: creds.url, key: creds.apiKey, secret: creds.apiSecret };
 }
 
 export async function processErpnextRetryQueue(
@@ -114,9 +78,10 @@ export async function processErpnextRetryQueue(
   }
 
   const kv = env.AUTH_KV as { get?: (key: string) => Promise<string | null> } | undefined;
-  const baseCreds = activeTenant !== '*'
+  const baseCredsResult = activeTenant !== '*'
     ? await resolveTenantErpnextCredentials(env, activeTenant)
     : await resolveTenantErpnextCredentials(env, 'default');
+  const baseCreds = baseCredsResult && !baseCredsResult.decryptFailed ? baseCredsResult : null;
 
   if (activeTenant !== '*' && !baseCreds) {
     log.info('ERPNext not configured, skipping retry queue');
@@ -138,7 +103,7 @@ export async function processErpnextRetryQueue(
              FROM erpnext_sync_queue q
              LEFT JOIN orders o ON q.entity_type = 'order' AND o.id = q.entity_id
              WHERE q.status = 'pending'
-               AND (q.next_retry_at IS NULL OR q.next_retry_at <= datetime('now'))
+               AND (q.next_retry_at IS NULL OR datetime(q.next_retry_at) <= datetime('now'))
                AND COALESCE(NULLIF(TRIM(q.tenant_id), ''), COALESCE(NULLIF(TRIM(o.tenant_id), ''), 'default')) = ?
              ORDER BY q.created_at ASC
              LIMIT 50`
@@ -153,7 +118,7 @@ export async function processErpnextRetryQueue(
               `SELECT id, entity_type, entity_id, action, payload, attempts, next_retry_at, tenant_id
                FROM erpnext_sync_queue
                WHERE status = 'pending'
-                 AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                 AND (next_retry_at IS NULL OR datetime(next_retry_at) <= datetime('now'))
                  AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
                ORDER BY created_at ASC
                LIMIT 50`
@@ -167,7 +132,7 @@ export async function processErpnextRetryQueue(
               `SELECT id, entity_type, entity_id, action, payload, attempts, next_retry_at
                FROM erpnext_sync_queue
                WHERE status = 'pending'
-                 AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                 AND (next_retry_at IS NULL OR datetime(next_retry_at) <= datetime('now'))
                ORDER BY created_at ASC
                LIMIT 50`
             )
@@ -184,7 +149,7 @@ export async function processErpnextRetryQueue(
              FROM erpnext_sync_queue q
              LEFT JOIN orders o ON q.entity_type = 'order' AND o.id = q.entity_id
              WHERE q.status = 'pending'
-               AND (q.next_retry_at IS NULL OR q.next_retry_at <= datetime('now'))
+               AND (q.next_retry_at IS NULL OR datetime(q.next_retry_at) <= datetime('now'))
              ORDER BY q.created_at ASC
              LIMIT 50`
           )
@@ -197,7 +162,7 @@ export async function processErpnextRetryQueue(
               `SELECT id, entity_type, entity_id, action, payload, attempts, next_retry_at, tenant_id
                FROM erpnext_sync_queue
                WHERE status = 'pending'
-                 AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                 AND (next_retry_at IS NULL OR datetime(next_retry_at) <= datetime('now'))
                ORDER BY created_at ASC
                LIMIT 50`
             )
@@ -209,7 +174,7 @@ export async function processErpnextRetryQueue(
               `SELECT id, entity_type, entity_id, action, payload, attempts, next_retry_at
                FROM erpnext_sync_queue
                WHERE status = 'pending'
-                 AND (next_retry_at IS NULL OR next_retry_at <= datetime('now'))
+                 AND (next_retry_at IS NULL OR datetime(next_retry_at) <= datetime('now'))
                ORDER BY created_at ASC
                LIMIT 50`
             )
@@ -236,9 +201,10 @@ export async function processErpnextRetryQueue(
     const rowTenant = resolveQueueRowTenant(row, activeTenant);
 
     try {
-      const rowCreds = activeTenant === '*'
+      const rowCredsResult = activeTenant === '*'
         ? await resolveTenantErpnextCredentials(env, rowTenant)
         : baseCreds;
+      const rowCreds = rowCredsResult && !rowCredsResult.decryptFailed ? rowCredsResult : null;
       if (!rowCreds) {
         throw new Error(`ERPNext credentials not configured for tenant ${rowTenant}`);
       }
@@ -268,6 +234,8 @@ export async function processErpnextRetryQueue(
         if (syncRes && typeof syncRes === 'object' && 'ok' in syncRes && (syncRes as { ok?: boolean }).ok === false) {
           throw new Error('ERPNext order sync failed');
         }
+      } else {
+        throw new Error(`Unsupported ERPNext sync entity_type: ${String(row.entity_type || 'unknown')}`);
       }
 
       try {
@@ -308,8 +276,10 @@ export async function processErpnextRetryQueue(
       succeeded++;
     } catch (err) {
       const errMsg = (err as Error)?.message ?? String(err);
-      const isPermanentOrderReject = errMsg.includes('Cannot sync cancelled, failed, or refunded order');
-      const attemptsLeft = isPermanentOrderReject ? 0 : MAX_RETRIES - attempts;
+      const isPermanentReject =
+        errMsg.includes('Cannot sync cancelled, failed, or refunded order') ||
+        errMsg.includes('Unsupported ERPNext sync entity_type');
+      const attemptsLeft = isPermanentReject ? 0 : MAX_RETRIES - attempts;
       const nextRetry = attemptsLeft > 0
         ? new Date(Date.now() + Math.min(5 * 60, 2 ** attempts * 30) * 1000).toISOString()
         : null;
@@ -388,22 +358,8 @@ export async function processErpnextRetryQueue(
 }
 
 export async function processErpnextProductSync(
-  env: Record<string, unknown>
+  _env: Record<string, unknown>
 ): Promise<{ synced: number; errors: number }> {
-  const client = createErpnextProductClient(env);
-
-  if (!client) {
-    log.info('ERPNext not configured, skipping product sync');
-    return { synced: 0, errors: 0 };
-  }
-
-  try {
-    const result: { synced: number; errors: number } = { synced: 0, errors: 0 };
-    return result;
-  } catch (err) {
-    log.error('erpnext_product_sync_error', {
-      error: (err as Error)?.message
-    });
-    return { synced: 0, errors: 1 };
-  }
+  log.info('ERPNext scheduled product sync is disabled');
+  return { synced: 0, errors: 0 };
 }

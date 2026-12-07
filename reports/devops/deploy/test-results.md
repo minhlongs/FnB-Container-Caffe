@@ -1,37 +1,34 @@
-# Smoke Test & Verification Results — AURA OS
+# Smoke Test Results — Production Post-Deploy Verification (`2026-11-23T08:40:03Z`)
 
-## Verification Summary: 🟢 100% PASS
+## 1. Live Worker API & Readiness Probes
+| Endpoint | HTTP | Verified Result | Status |
+|---|---|---|---|
+| `GET https://aura-space-worker.sadec-marketing-hub.workers.dev/api/health` | `200` | `{"status":"ok","version":"27a04144","liveness":true,"readiness":true}` | PASS |
+| `GET https://aura-space-worker.sadec-marketing-hub.workers.dev/api/health?ready=1` | `200` | `{"status":"ok","version":"27a04144","d1":"connected","dependencies":{"d1_database":{"status":"healthy","latencyMs":24}}}` | PASS |
+| `GET https://aura-space-worker.sadec-marketing-hub.workers.dev/api/version` | `200` | `{"shortSha":"27a04144","fullSha":"27a041441fd41c73dcede0794be609021404ca1f","environment":"production"}` | PASS |
+| `GET /api/products` | `200` | `{"success":true,"data":[...]}` (`49` products, `21,504` bytes) | PASS |
+| `GET /api/tables` | `200` | `{"success":true,"data":[...]}` (`12` tables, statuses `Available`/`Reserved`) | PASS |
+| `GET /api/loyalty/rewards` (unauth) | `401` | Fail-closed auth guard | PASS |
+| `GET /api/admin/orders` (unauth) | `401` | Fail-closed RBAC guard | PASS |
+| `GET /api/admin/customers` (unauth) | `401` | Fail-closed RBAC guard | PASS |
+| `GET /api/shifts/payouts` (unauth) | `401` | Fail-closed shift actor guard | PASS |
+| `GET /api/shifts/reconciliations` (unauth) | `401` | Fail-closed shift reconciliation guard | PASS |
 
-- **Deployment Version**: `a8190d5a`
-- **Deployment Timestamp**: 2026-10-16T02:14:23Z
-- **Worker Version ID**: `62239ad0-a40e-4a33-8c44-b6a4fbfbfb4c`
-- **Pages Deployment**: `https://50e54168.fnb-caffe-container.pages.dev` / `https://auraspace.cafe`
-- **Total Test Suites**: 441 passed (441)
-- **Total Tests**: 4,017 passed (4,017)
-- **Playwright WebKit / Mobile Safari & Chrome E2E**: 6 passed (6)
-- **Live Smoke Probes**: 6/6 passed
+## 2. Live Custom Domain (`https://auraspace.cafe`) SPA & Asset Probes
+| Endpoint | HTTP | Verified Result | Status |
+|---|---|---|---|
+| `GET https://auraspace.cafe/version.json` | `200` | `{"sha":"27a041441fd41c73dcede0794be609021404ca1f","shortSha":"27a04144","buildTime":"2026-11-23T08:37:47Z","deployScript":"deploy-cloudflare.sh"}` | PASS |
+| `GET https://auraspace.cafe/` | `200` | Serves `assets/index-Bz78vSCj.js` (matches `27a04144` Vite build) | PASS |
+| `GET https://auraspace.cafe/menu` | `200` | SPA route reachable | PASS |
+| `GET https://auraspace.cafe/pos` | `200` | SPA route reachable | PASS |
+| `GET https://auraspace.cafe/kds` | `200` | SPA route reachable | PASS |
+| `GET https://auraspace.cafe/admin/login` | `200` | SPA route reachable | PASS |
+| `GET https://auraspace.cafe/robots.txt` | `200` | Static SEO asset reachable | PASS |
+| `GET https://auraspace.cafe/sitemap.xml` | `200` | Static SEO asset reachable | PASS |
 
----
+## 3. Pre-Deploy CI Gate Summary (`main` run `45137756849` on `27a04144`)
+- `lint-and-test` → `SUCCESS`
+- `e2e-smoke` → `SUCCESS`
 
-## 1. Automated Test Suite Breakdown
-
-| Test Category | Target File / Suite | Count | Result |
-| :--- | :--- | :--- | :--- |
-| **Playwright Safari E2E** | `tests/playwright/admin-safari-audit.spec.ts` | 6 tests | ✅ PASS |
-| **Playwright Debug Specs** | `tests/playwright/debug_errors.spec.ts` | 2 tests | ✅ PASS |
-| **Domain Contracts** | `worker/src/__tests__/integrations/*-contract.test.ts` | 68 tests | ✅ PASS |
-| **Full Vitest Suite** | `packages/`, `src/`, `worker/` | 4,017 tests | ✅ PASS |
-
----
-
-## 2. Live Edge Endpoint Smoke Probes
-
-| Endpoint | Target URL | Expected | Actual Result | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **Worker Health** | `/api/health` | HTTP 200 `status: ok` | `HTTP 200 {"status":"ok","version":"a8190d5a"}` | ✅ PASS |
-| **Worker Version** | `/api/version` | HTTP 200 `shortSha: a8190d5a` | `HTTP 200 {"shortSha":"a8190d5a"}` | ✅ PASS |
-| **Pages Version Fingerprint**| `https://auraspace.cafe/version.json` | SHA `a8190d5a` | `{"shortSha":"a8190d5a","buildTime":"2026-10-16T02:14:23Z"}` | ✅ PASS |
-| **Service Worker Cache** | `https://auraspace.cafe/sw.js` | `aura-static-v4` | `const CACHE_VERSION = 'aura-v4';` | ✅ PASS |
-| **CSP Header Fonts** | `https://auraspace.cafe` | Whitelisted Google Fonts | `style-src ... fonts.googleapis.com; font-src ... fonts.gstatic.com` | ✅ PASS |
-| **Short Admin Route SPA** | `https://auraspace.cafe/admin/menu` | HTTP 200 SPA rewrite | HTTP 200 OK | ✅ PASS |
-| **Bearer Auth Edge Guard**| `/api/auth/me` with Bearer header | Proper auth validation | HTTP 401 JSON invalid signature / expiry | ✅ PASS |
+## Unresolved Questions
+- None.

@@ -18,10 +18,11 @@ export function ManageMenuTabBar({ activeTab, onChange }: ManageMenuTabBarProps)
     { key: 'products', label: t('adminMenu.tabProducts') },
     { key: 'categories', label: t('adminMenu.tabCategories') },
     { key: 'modifiers', label: t('adminMenu.tabModifiers') },
+    { key: 'happy-hour', label: t('adminMenu.tabHappyHour', { defaultValue: 'Giờ vàng (Happy Hour)' }) },
   ];
 
   return (
-    <div className="mb-6 flex gap-1 border-b border-border">
+    <div className="mb-6 flex gap-1 border-b border-[var(--aura-outline-variant,#44474d)]">
       {tabs.map((tab) => (
         <button
           key={tab.key}
@@ -29,8 +30,8 @@ export function ManageMenuTabBar({ activeTab, onChange }: ManageMenuTabBarProps)
           className={cn(
             'px-4 py-3 text-sm font-medium transition-colors border-b-2 -mb-px',
             activeTab === tab.key
-              ? 'border-primary text-primary'
-              : 'border-transparent text-muted hover:text-foreground',
+              ? 'border-[var(--aura-primary,#b8c7e2)] text-[var(--aura-primary,#b8c7e2)]'
+              : 'border-transparent text-[var(--aura-text-muted,#8a8e96)] hover:text-[var(--aura-on-surface,#d4e3ff)]',
           )}
         >
           {tab.label}

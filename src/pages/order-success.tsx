@@ -21,12 +21,15 @@
 'use client';
 
 import { useSearchParams, useNavigate } from 'react-router-dom';
-import { useEffect, useCallback, useMemo } from 'react';
+import { useEffect, useCallback, useMemo, useState } from 'react';
 import { HelmetHead } from '@/components/seo/HelmetHead';
 import { useOrderObservation } from '@/hooks/use-order-observation';
 import { useCartStore } from '@/hooks/stores/use-cart-store';
 import { useToast } from '@/components/ui/toast';
 import { StitchOrderSuccessNew, type OrderSuccessNewData } from '@/components/stitch/StitchOrderSuccessNew';
+import { apiFetch } from '@/lib/api-client';
+import { isAllowedPaymentUrl } from '@/lib/safe-redirect';
+import { getGuestOrderToken, rememberGuestOrderToken, stripOrderTokenFromBrowserUrl } from '@/lib/guest-order-token';
 import { acknowledgeCheckoutOrder } from './checkout-intent';
 
 /* ---- Types --------------------------------------------------------- */
@@ -45,29 +48,41 @@ export function OrderSuccessPage(_props: Readonly<OrderSuccessPageProps>) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const orderId = searchParams.get('order_id');
+  const queryOrderToken = searchParams.get('order_token');
+  useEffect(() => {
+    if (orderId && queryOrderToken) {
+      rememberGuestOrderToken(orderId, queryOrderToken);
+      stripOrderTokenFromBrowserUrl();
+    }
+  }, [orderId, queryOrderToken]);
   const POLL_TIMEOUT_MS = 10 * 60 * 1000; // 10 min
 
   const { currentOrder, matchedOrder, loading, error, refresh: handleRetry } =
-    useOrderObservation(orderId, { timeoutMs: POLL_TIMEOUT_MS });
+    useOrderObservation(orderId, {
+      timeoutMs: POLL_TIMEOUT_MS,
+      orderToken: queryOrderToken,
+    });
+
+  const [isRetryingPayment, setIsRetryingPayment] = useState(false);
 
   useEffect(() => {
-    if (orderId && matchedOrder
-      && ['paid', 'completed', 'refunded', 'partially_refunded'].includes(matchedOrder.paymentStatus)) {
+    if (!orderId || !matchedOrder) return;
+    const normalizedPaymentStatus = String(matchedOrder.paymentStatus ?? '').toLowerCase();
+    const isPaymentConfirmed = ['paid', 'completed', 'refunded', 'partially_refunded'].includes(normalizedPaymentStatus);
+    const isCodConfirmed = String(matchedOrder.paymentMethod ?? '').toLowerCase() === 'cod';
+    if (isPaymentConfirmed || isCodConfirmed) {
       acknowledgeCheckoutOrder(orderId);
+      try {
+        localStorage.removeItem('pendingOrder');
+        localStorage.removeItem('aura_active_booking');
+        localStorage.removeItem('aura_checkout_form');
+        sessionStorage.removeItem('aura_last_order');
+      } catch { /* storage unavailable */ }
+      // Clear cart only once the confirmed order has been acknowledged,
+      // so unrelated cart items from other sessions are not wiped.
+      useCartStore.getState().clearCart();
     }
   }, [orderId, matchedOrder]);
-
-  // Remove legacy order caches; confirmation details always come from the order API.
-  useEffect(() => {
-    try {
-      localStorage.removeItem('pendingOrder');
-      localStorage.removeItem('aura_active_booking');
-      localStorage.removeItem('aura_checkout_form');
-      sessionStorage.removeItem('aura_last_order');
-    } catch { /* storage unavailable */ }
-    // Ensure cart is cleared after completed order checkout
-    useCartStore.getState().clearCart();
-  }, []);
 
   // Navigation callbacks for StitchOrderSuccessNew
   const handleBack = useCallback(() => {
@@ -89,23 +104,80 @@ export function OrderSuccessPage(_props: Readonly<OrderSuccessPageProps>) {
   const { showToast } = useToast();
   const handleReorder = useCallback(() => {
     if (!currentOrder?.items?.length) return;
-    acknowledgeCheckoutOrder(currentOrder.id);
     clearCart();
     currentOrder.items.forEach((item) => {
       const rawItem = item as unknown as Record<string, unknown>;
-      const resolvedProductId = String(rawItem.product_id ?? rawItem.productId ?? rawItem.id ?? item.name);
+      // Prefer catalog references so checkout can match back to the menu.
+      const resolvedProductId = String(
+        rawItem.menuItemId ?? rawItem.productId ?? rawItem.product_id ?? rawItem.id ?? item.name,
+      ).trim();
+      const modifierNames = (item.modifiers ?? []).map((m) => String(m.name));
+      const priceCents = item.unitPriceCents ?? Number(rawItem.unit_price ?? rawItem.price ?? 0);
       for (let i = 0; i < item.quantity; i++) {
         addItem({
-          id: resolvedProductId,
-          productId: resolvedProductId,
+          id: `${resolvedProductId}${modifierNames.join('-')}`,
+          productId: resolvedProductId || undefined,
           name: item.name,
-          price: item.unitPriceCents ?? Number(rawItem.price ?? rawItem.unit_price ?? 0),
+          price: priceCents,
+          modifiers: modifierNames,
+          notes: item.notes ?? undefined,
         });
       }
     });
     showToast('Đã thêm lại vào giỏ hàng', 'success');
     navigate('/menu');
   }, [currentOrder, clearCart, addItem, showToast, navigate]);
+
+  const handleRetryPayment = useCallback(async () => {
+    if (!matchedOrder?.id || isRetryingPayment) return;
+    setIsRetryingPayment(true);
+    try {
+      const guestToken = queryOrderToken || getGuestOrderToken(matchedOrder.id);
+      const totalAmount = Math.round(
+        matchedOrder.totalAmount ?? (matchedOrder as unknown as { total?: number }).total ?? 0
+      );
+      const res = await apiFetch<{
+        checkoutUrl?: string;
+        checkout_url?: string;
+        payment_url?: string;
+        data?: { checkoutUrl?: string; paymentUrl?: string };
+      }>('/api/payment/create-link', {
+        method: 'POST',
+        headers: guestToken ? { 'X-Order-Token': guestToken } : undefined,
+        body: JSON.stringify({
+          order_id: matchedOrder.id,
+          amount: totalAmount,
+          description: `Order #${matchedOrder.orderNumber || matchedOrder.id.slice(0, 8)}`,
+          regenerate: true,
+        }),
+      });
+      const targetUrl =
+        res.checkoutUrl || res.checkout_url || res.payment_url || res.data?.checkoutUrl || res.data?.paymentUrl;
+      let safeTargetUrl: string | null = null;
+      if (typeof targetUrl === 'string' && targetUrl.trim()) {
+        try {
+          const parsed = new URL(targetUrl.trim(), window.location.origin);
+          if (isAllowedPaymentUrl(parsed.toString(), window.location.origin)) {
+            safeTargetUrl = parsed.toString();
+          }
+        } catch {
+          safeTargetUrl = null;
+        }
+      }
+      if (!safeTargetUrl) {
+        showToast('Không thể tạo liên kết thanh toán PayOS. Vui lòng thử lại.', 'error');
+        return;
+      }
+      window.location.assign(safeTargetUrl);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Không thể tạo liên kết thanh toán PayOS.',
+        'error'
+      );
+    } finally {
+      setIsRetryingPayment(false);
+    }
+  }, [matchedOrder, isRetryingPayment, queryOrderToken, showToast]);
 
   const orderForDisplay = matchedOrder && matchedOrder.items.length > 0
     ? matchedOrder
@@ -121,6 +193,25 @@ export function OrderSuccessPage(_props: Readonly<OrderSuccessPageProps>) {
   // Money is stored in cents server-side; convert once at this boundary.
   const orderSuccessData: OrderSuccessNewData | null = useMemo(() => {
     if (orderForDisplay) {
+      const rawOrder = orderForDisplay as unknown as Record<string, unknown>;
+      const customerName =
+        typeof rawOrder.customerName === 'string'
+          ? rawOrder.customerName
+          : typeof rawOrder.customer_name === 'string'
+            ? rawOrder.customer_name
+            : '';
+      const pointsEarned =
+        typeof rawOrder.pointsEarned === 'number'
+          ? rawOrder.pointsEarned
+          : typeof rawOrder.points_earned === 'number'
+            ? rawOrder.points_earned
+            : undefined;
+      const cashbackEarned =
+        typeof rawOrder.cashbackEarned === 'number'
+          ? rawOrder.cashbackEarned
+          : typeof rawOrder.cashback_earned === 'number'
+            ? rawOrder.cashback_earned
+            : undefined;
       return {
         orderId: orderForDisplay.orderNumber || orderForDisplay.id || '---',
         items: orderForDisplay.items.map((item, index) => ({
@@ -135,8 +226,10 @@ export function OrderSuccessPage(_props: Readonly<OrderSuccessPageProps>) {
         paymentStatus: orderForDisplay.paymentStatus,
         paymentMethod: orderForDisplay.paymentMethod,
         locationName: 'AURA CAFE',
-        customerName: '',
+        customerName,
         table: orderForDisplay.table?.name,
+        pointsEarned,
+        cashbackEarned,
       };
     }
     return null;
@@ -157,6 +250,8 @@ export function OrderSuccessPage(_props: Readonly<OrderSuccessPageProps>) {
         onTrackOrder={handleTrackOrder}
         onRefresh={handleRetry}
         onReorder={handleReorder}
+        onRetryPayment={handleRetryPayment}
+        isRetryingPayment={isRetryingPayment}
       />
     </>
   );

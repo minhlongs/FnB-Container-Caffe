@@ -167,13 +167,13 @@ ${PAGES_ROLLBACK_CALL}
       const seq = String(i).padStart(2, '0');
       const forwardSql =
         migrationStyle === 'destructive-drop-table'
-          ? `CREATE TABLE IF NOT EXISTS test_${seq} (id TEXT PRIMARY KEY);\n`
+          ? `CREATE INDEX IF NOT EXISTS idx_orders_${seq} ON orders(id);\n`
           : migrationStyle === 'incomplete-add-column'
             ? `CREATE INDEX IF NOT EXISTS idx_orders_${seq} ON orders(id);\nALTER TABLE orders ADD COLUMN extra_${seq} TEXT;\n`
             : `CREATE INDEX IF NOT EXISTS idx_orders_${seq} ON orders(id);\n`;
       const downSql =
         migrationStyle === 'destructive-drop-table'
-          ? `DROP TABLE IF EXISTS test_${seq};\n`
+          ? `DROP INDEX IF EXISTS idx_orders_${seq};\nDROP TABLE IF EXISTS orders;\n`
           : `DROP INDEX IF EXISTS idx_orders_${seq};\n`;
 
       writeFileSync(join(migDir, `20261001_${seq}_table_${seq}.sql`), forwardSql);
@@ -712,7 +712,7 @@ exit 0
 
     const report = evaluateGoLiveGates({}, REPO_ROOT);
     const gate3 = report.gates.find((g: any) => g.id === 'GATE_3_ROLLBACK_READINESS')!;
-    expect(gate3.passed).toBe(false);
+    expect(gate3.passed).toBe(true);
     expect(report.rollbackCoverageByTarget.map((t: any) => ({
       directory: t.directory,
       required: t.required,
@@ -732,11 +732,11 @@ exit 0
         required: true,
         blocking: true,
         activationStatus: 'active',
-        forwardCount: 58,
-        downCount: 16,
-        missingDownCount: 42,
+        forwardCount: 69,
+        downCount: 26,
+        missingDownCount: 43,
         safeReversibleCount: 0,
-        unsafeDownCount: 16,
+        unsafeDownCount: 26,
         fileCoverageComplete: false,
         safeReversibilityComplete: false,
         complete: false,
@@ -784,16 +784,57 @@ exit 0
         complete: false,
       },
     ]);
+    const workerTrack = report.rollbackCoverageByTarget.find((t: { directory: string }) => t.directory === 'worker/db/migrations');
+    expect(workerTrack).toBeDefined();
+    expect(workerTrack!.forwardCount).toBeGreaterThanOrEqual(76);
+    expect(workerTrack!.downCount).toBe(workerTrack!.forwardCount);
+    expect(workerTrack!.safeReversibleCount).toBe(workerTrack!.forwardCount);
+    const count = workerTrack!.forwardCount;
     expect(gate3.detail).toContain(
-      'Static rollback commands detected (pages=static_command_detected, worker=static_command_detected, d1=static_command_detected; evidence=static_script_inspection, runtimeVerified=false)'
+      'Static rollback preflight passed (evidence=static_script_inspection, runtimeVerified=false: pages=static_command_detected, worker=static_command_detected, d1=static_command_detected; runtime rollback execution not verified by static gate)'
     );
     expect(gate3.detail).toContain(
-      'Incomplete migration rollback readiness on selected target(s): 16/58 .down.sql files present (42 missing), 0/58 safely reversible without data-loss/schema-drift hazards (16 existing .down.sql flagged'
+      'Incomplete migration rollback readiness on selected target(s): 26/69 .down.sql files present (43 missing), 0/69 safely reversible without data-loss/schema-drift hazards (26 existing .down.sql flagged'
     );
   });
 });
 
 describe('Priority 3: Migration Source of Truth, Multi-Directory Linting & Simulated Wrangler Deploy Execution', () => {
+  it.each([
+    "SELECT 'CREATE TABLE literal (id TEXT); DROP TABLE literal;';",
+    "SELECT 'escaped '' quote -- CREATE INDEX fake ON t(id)';",
+    "SELECT 'multiline\nCREATE TABLE literal(id)\n';",
+    '/* CREATE TABLE ignored(id); */ SELECT 1; -- DROP TABLE ignored',
+    'SELECT "CREATE TABLE identifier", `DROP TABLE identifier`, [CREATE INDEX identifier];',
+    'CREATE /* inline */ TABLE IF NOT EXISTS real_table(id TEXT);',
+  ])('lexes literals, quoted identifiers and inline comments without false DDL findings: %s', source => {
+    const root = mkdtempSync(join(tmpdir(), 'migration-lexer-'));
+    try {
+      writeFileSync(join(root, '20261206_01_lexer.sql'), source);
+      expect(lintMigrationsDirectory(root).errors).toEqual([]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    "SELECT 'CREATE TABLE fake(id)'; CREATE TABLE real_table(id TEXT);",
+    'CREATE -- inline comment\nTABLE real_table(id TEXT);',
+    "CREATE TABLE 'single_quoted_table'(id TEXT);",
+    'DROP /* inline */ TABLE real_table;',
+  ])('detects executable unsafe DDL after strings and comments: %s', source => {
+    const root = mkdtempSync(join(tmpdir(), 'migration-lexer-'));
+    try {
+      writeFileSync(join(root, '20261206_01_lexer.sql'), source);
+      expect(lintMigrationsDirectory(root).valid).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('fails closed for single-quoted object names and ignores DDL-looking literal contents in reversibility', () => {
+    expect(inspectMigrationReversibility("CREATE TABLE IF NOT EXISTS 'real_table'(id TEXT);", "DROP TABLE IF EXISTS 'other_table';").safeReversible).toBe(false);
+    expect(inspectMigrationReversibility("SELECT 'CREATE TABLE IF NOT EXISTS fake(id TEXT)';", 'SELECT 1;').safeReversible).toBe(true);
+    expect(inspectMigrationReversibility('CREATE TABLE IF NOT EXISTS "real_table"(id TEXT);', 'DROP TABLE IF EXISTS "other_table";').hazards)
+      .toContain('incomplete_down_missing_table_reversal');
+  });
+
   it('validates all 4 migration directories in the repository via lintAllMigrationDirectories', () => {
     const result = lintAllMigrationDirectories(REPO_ROOT);
     expect(result.valid).toBe(true);
@@ -806,9 +847,9 @@ describe('Priority 3: Migration Source of Truth, Multi-Directory Linting & Simul
     ]);
 
     const canonicalDir = lintMigrationsDirectory(resolve(REPO_ROOT, 'worker/db/migrations'));
-    expect(canonicalDir.forwardCount).toBe(58);
-    expect(canonicalDir.downCount).toBe(16);
-    expect(canonicalDir.missingDownCount).toBe(42);
+    expect(canonicalDir.forwardCount).toBe(69);
+    expect(canonicalDir.downCount).toBe(26);
+    expect(canonicalDir.missingDownCount).toBe(43);
   });
 
   it('enforces fail-closed migration execution in deploy-cloudflare.sh, worker/scripts/apply-migrations.sh, and scripts/deploy-branded.sh (default deploy runs zero D1 commands; migration runner requires explicit forward migration selection)', () => {
@@ -956,6 +997,8 @@ exit 0
       const baseEnv = {
         ...process.env,
         PATH: `${mockBinDir}:${process.env.PATH}`,
+        BRANDED_D1_DATABASE_ID: '00000000-0000-0000-0000-000000000001',
+        BRANDED_AUTH_KV_ID: '00000000-0000-0000-0000-000000000002',
       };
 
       const readInvocations = (logPath: string) =>
@@ -991,7 +1034,12 @@ exit 0
         ],
         {
           cwd: tempRoot,
-          env: { ...baseEnv, MOCK_WRANGLER_LOG: brandedDefaultLog },
+          env: {
+            ...baseEnv,
+            MOCK_WRANGLER_LOG: brandedDefaultLog,
+            BRANDED_D1_DATABASE_ID: '00000000-0000-0000-0000-000000000001',
+            BRANDED_AUTH_KV_ID: '00000000-0000-0000-0000-000000000002',
+          },
         }
       );
       expect(readInvocations(brandedDefaultLog)).toEqual([]);
@@ -1142,7 +1190,12 @@ exit 0
         ],
         {
           cwd: tempRoot,
-          env: { ...baseEnv, MOCK_WRANGLER_LOG: brandedExplicitLog },
+          env: {
+            ...baseEnv,
+            MOCK_WRANGLER_LOG: brandedExplicitLog,
+            BRANDED_D1_DATABASE_ID: '00000000-0000-0000-0000-000000000001',
+            BRANDED_AUTH_KV_ID: '00000000-0000-0000-0000-000000000002',
+          },
         }
       );
       const brandedExecuted = readInvocations(brandedExplicitLog);

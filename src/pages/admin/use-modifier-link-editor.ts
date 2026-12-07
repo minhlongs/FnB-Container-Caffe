@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useTranslation } from 'react-i18next';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useClientSessionScope } from '@/lib/client-session';
 import { apiFetch } from './menu-api';
@@ -23,6 +24,7 @@ export function useProductGroups(productId: string | null) {
 }
 
 export function useModifierLinkEditor() {
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
   const session = useClientSessionScope();
   const [productId, setProductId] = useState<string>('');
@@ -47,6 +49,7 @@ export function useModifierLinkEditor() {
       apiFetch(`/api/menu-modifiers/products/${vars.productId}/groups`, {
         method: 'POST',
         body: JSON.stringify({ group_id: vars.groupId }),
+        headers: { 'If-Match': '*' },
       }),
     onSuccess: () => invalidateLinks(),
     onError: (err: Error) => setErrors({ _form: err.message }),
@@ -56,6 +59,7 @@ export function useModifierLinkEditor() {
     mutationFn: (vars: { productId: string; groupId: string }) =>
       apiFetch(`/api/menu-modifiers/products/${vars.productId}/groups/${vars.groupId}`, {
         method: 'DELETE',
+        headers: { 'If-Match': '*' },
       }),
     onSuccess: () => invalidateLinks(),
     onError: (err: Error) => setErrors({ _form: err.message }),
@@ -63,7 +67,7 @@ export function useModifierLinkEditor() {
 
   function toggleLink(groupId: string) {
     if (!productId) {
-      setErrors({ _form: 'adminMenu.productLinksNeedProduct' });
+      setErrors({ _form: t('adminMenu.productLinksNeedProduct') });
       return;
     }
     setErrors({});

@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { subscribeSessionChange } from '@/lib/client-session';
+import { isSameAccountScope, subscribeSessionChange } from '@/lib/client-session';
 
 /* ═══════════════════════════════════════════════════════════════════
    Cart store — Zustand with localStorage aura_cart migration.
@@ -216,8 +216,13 @@ export const useCartStore = create<CartState>((set, get) => ({
 
 // Reset cart state and storage whenever the active user or tenant session changes
 // so cart items, table context, and promo state never bleed across accounts.
+// Exception: during active checkout, cart must be preserved for guest-login-during-checkout.
 if (typeof window !== 'undefined') {
-  subscribeSessionChange(() => {
-    useCartStore.getState().clearCart();
+  subscribeSessionChange((next, previous) => {
+    if (!isSameAccountScope(next, previous)) {
+      // Preserve cart during active checkout so guest login doesn't lose items.
+      const hasActiveCheckoutIntent = typeof sessionStorage !== 'undefined' && sessionStorage.getItem('aura_checkout_intent_v1');
+      if (!hasActiveCheckoutIntent) useCartStore.getState().clearCart();
+    }
   });
 }

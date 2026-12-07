@@ -21,17 +21,18 @@ export function InventoryMovementsTab({
   }, [movements, filterType]);
 
   const typeLabels: Record<string, { label: string; badge: string }> = {
-    in: { label: 'Nhập kho', badge: 'bg-emerald-500/20 text-emerald-300' },
-    out: { label: 'Xuất kho', badge: 'bg-sky-500/20 text-sky-300' },
-    adjustment: { label: 'Kiểm kê', badge: 'bg-amber-500/20 text-amber-300' },
-    adjust: { label: 'Kiểm kê', badge: 'bg-amber-500/20 text-amber-300' },
-    waste: { label: 'Hao hụt', badge: 'bg-rose-500/20 text-rose-300' },
+    in: { label: 'Nhập kho', badge: 'bg-[var(--aura-secondary,#c6c6c7)]/20 text-[var(--aura-secondary,#c6c6c7)]' },
+    out: { label: 'Xuất kho', badge: 'bg-[var(--aura-primary,#b8c7e2)]/20 text-[var(--aura-primary,#b8c7e2)]' },
+    consumption: { label: 'Tiêu hao bán hàng', badge: 'bg-[var(--aura-tertiary,#efbd8a)]/20 text-[var(--aura-tertiary,#efbd8a)]' },
+    adjustment: { label: 'Kiểm kê', badge: 'bg-[var(--aura-tertiary,#efbd8a)]/20 text-[var(--aura-tertiary,#efbd8a)]' },
+    adjust: { label: 'Kiểm kê', badge: 'bg-[var(--aura-tertiary,#efbd8a)]/20 text-[var(--aura-tertiary,#efbd8a)]' },
+    waste: { label: 'Hao hụt', badge: 'bg-[var(--aura-error,#ffb4ab)]/20 text-[var(--aura-error,#ffb4ab)]' },
   };
 
   return (
     <div className="space-y-4">
       <div className="flex items-center gap-2 overflow-x-auto pb-1">
-        {['ALL', 'in', 'out', 'adjustment', 'waste'].map((t) => (
+        {['ALL', 'in', 'out', 'consumption', 'adjustment', 'waste'].map((t) => (
           <button
             key={t}
             type="button"
@@ -99,7 +100,7 @@ export function InventoryMovementsTab({
                         </span>
                       </td>
                       <td className={`py-3 px-4 text-right font-mono font-bold ${
-                        item.quantity > 0 ? 'text-emerald-400' : 'text-rose-400'
+                        item.quantity > 0 ? 'text-[var(--aura-secondary,#c6c6c7)]' : 'text-[var(--aura-error,#ffb4ab)]'
                       }`}>
                         {item.quantity > 0 ? `+${item.quantity}` : item.quantity}
                       </td>

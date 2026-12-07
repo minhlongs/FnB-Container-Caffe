@@ -107,7 +107,10 @@ export class OrderBroadcaster {
   private ready: Promise<void> = Promise.resolve();
   private pending: Promise<void> = Promise.resolve();
   public recentOrders: Map<string, Record<string, unknown>> = new Map();
-  private sessions: Map<{ send: (msg: string) => void }, { tenantId: string }> = new Map();
+  private sessions: Map<
+    { send: (msg: string) => void },
+    { tenantId: string; audience: 'staff' | 'guest'; role?: string; orderId?: string }
+  > = new Map();
 
   /**
    * CF hands a DO its own `state` — which owns `storage` and
@@ -173,6 +176,8 @@ export class OrderBroadcaster {
       this.state.orders = orders;
       this.state.seq = seq;
 
+      // Refresh insertion order so cacheKey is always the newest entry before evicting oldest keys.
+      this.recentOrders.delete(cacheKey);
       this.recentOrders.set(cacheKey, {
         ...rawEvent,
         ...persisted,
@@ -181,15 +186,60 @@ export class OrderBroadcaster {
       });
       while (this.recentOrders.size > MAX_ORDERS) {
         const oldestKey = this.recentOrders.keys().next().value;
-        if (!oldestKey || oldestKey === cacheKey) break;
+        if (!oldestKey) break;
+        if (oldestKey === cacheKey) {
+          this.recentOrders.delete(oldestKey);
+          this.recentOrders.set(cacheKey, {
+            ...rawEvent,
+            ...persisted,
+            __tenant_id: orderTenant,
+            _cachedAt: Date.now(),
+          });
+          continue;
+        }
         this.recentOrders.delete(oldestKey);
       }
 
-      const payloadMsg = JSON.stringify({ type: 'order_update', order: persisted, tenantId: orderTenant });
+      const staffPayloadMsg = JSON.stringify({ type: 'order_update', order: persisted, tenantId: orderTenant });
+      const redactKitchenPii = <T extends Record<string, unknown>>(order: T): T => ({
+        ...order,
+        customer_phone: '',
+        ...('customer_email' in order ? { customer_email: '' } : {}),
+        ...('customer_address' in order ? { customer_address: '' } : {}),
+        ...('delivery_address' in order ? { delivery_address: '' } : {}),
+        ...('phone' in order ? { phone: '' } : {}),
+        ...('email' in order ? { email: '' } : {}),
+        ...('address' in order ? { address: '' } : {}),
+      });
+      const kitchenPayloadMsg = JSON.stringify({
+        type: 'order_update',
+        order: redactKitchenPii(persisted as unknown as Record<string, unknown>),
+        tenantId: orderTenant,
+      });
+      const guestRedactedOrder: OrderEvent = {
+        ...persisted,
+        customer_name: '',
+        customer_phone: '',
+      };
+      const guestPayloadMsg = JSON.stringify({
+        type: 'order_update',
+        order: guestRedactedOrder,
+        tenantId: orderTenant,
+      });
       for (const [sock, meta] of this.sessions.entries()) {
         if (meta.tenantId === '*' || meta.tenantId === orderTenant) {
+          if (meta.audience === 'guest') {
+            if (!meta.orderId || meta.orderId !== orderId) continue;
+            try {
+              sock.send(guestPayloadMsg);
+            } catch {
+              this.sessions.delete(sock);
+            }
+            continue;
+          }
+          const isKitchenRole = ['kitchen', 'barista', 'bep', 'chef'].includes(String(meta.role || '').toLowerCase());
           try {
-            sock.send(payloadMsg);
+            sock.send(isKitchenRole ? kitchenPayloadMsg : staffPayloadMsg);
           } catch {
             this.sessions.delete(sock);
           }
@@ -218,16 +268,66 @@ export class OrderBroadcaster {
       url.searchParams.get('storeId') ||
       'default';
     const socketTenant = normalizeOrderTenant(rawTenant);
+    const rawAudience = (
+      request.headers.get('X-Realtime-Audience') ||
+      request.headers.get('x-realtime-audience') ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    const audience: 'staff' | 'guest' = rawAudience === 'guest' ? 'guest' : 'staff';
+    const socketRole = (
+      request.headers.get('X-Realtime-Role') ||
+      request.headers.get('x-realtime-role') ||
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    const isKitchenRole = socketRole === 'kitchen' || socketRole === 'barista';
+    const targetOrderId = (
+      request.headers.get('X-Realtime-Order-ID') ||
+      request.headers.get('x-realtime-order-id') ||
+      ''
+    ).trim();
 
-    const recentList = Array.from(this.recentOrders.values()).filter((item) => {
+    const tenantFiltered = Array.from(this.recentOrders.values()).filter((item) => {
       const itemTenant = normalizeOrderTenant(
         item.__tenant_id || item.tenant_id || item.tenantId || 'default'
       );
-      return socketTenant === '*' || itemTenant === socketTenant;
+      if (!(socketTenant === '*' || itemTenant === socketTenant)) return false;
+      if (audience === 'guest') {
+        return Boolean(targetOrderId) && String(item.orderId || '') === targetOrderId;
+      }
+      return true;
     });
+    const recentList =
+      audience === 'guest'
+        ? tenantFiltered.map((item) => ({
+            ...item,
+            customer_name: '',
+            customer_phone: '',
+          }))
+        : isKitchenRole
+          ? tenantFiltered.map((item) => ({
+              ...item,
+              customer_phone: '',
+              ...('customer_email' in item ? { customer_email: '' } : {}),
+              ...('customer_address' in item ? { customer_address: '' } : {}),
+              ...('delivery_address' in item ? { delivery_address: '' } : {}),
+              ...('phone' in item ? { phone: '' } : {}),
+              ...('email' in item ? { email: '' } : {}),
+              ...('address' in item ? { address: '' } : {}),
+            }))
+          : tenantFiltered;
+    const sessionMeta = {
+      tenantId: socketTenant,
+      audience,
+      ...(socketRole ? { role: socketRole } : {}),
+      ...(targetOrderId ? { orderId: targetOrderId } : {}),
+    };
 
     if (socketOverride) {
-      this.sessions.set(socketOverride, { tenantId: socketTenant });
+      this.sessions.set(socketOverride, sessionMeta);
       socketOverride.send(JSON.stringify({ type: 'snapshot', orders: recentList }));
       if (typeof socketOverride.addEventListener === 'function') {
         socketOverride.addEventListener('close', () => this.sessions.delete(socketOverride));
@@ -237,11 +337,14 @@ export class OrderBroadcaster {
 
     const WsPairCtor = (globalThis as unknown as { WebSocketPair?: new () => { 0: WebSocket; 1: WebSocket & { accept: () => void } } }).WebSocketPair;
     if (typeof WsPairCtor === 'function') {
+      if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+        return new Response('Expected Upgrade: websocket', { status: 426 });
+      }
       const pair = new WsPairCtor();
       const client = pair[0];
       const server = pair[1];
       server.accept();
-      this.sessions.set(server, { tenantId: socketTenant });
+      this.sessions.set(server, sessionMeta);
       server.send(JSON.stringify({ type: 'snapshot', orders: recentList }));
       server.addEventListener('close', () => this.sessions.delete(server));
       return new Response(null, { status: 101, webSocket: client } as ResponseInit);

@@ -32,11 +32,11 @@ describe('useKDS authoritative session cache', () => {
     await waitFor(() => expect(result.current.orders[0]?.id).toBe('ORD_1'));
     expect(apiFetch).toHaveBeenCalledWith('/api/kds/orders', { signal: expect.any(AbortSignal) });
   });
-  it('filters by station and uses REST for filtered queues', async () => {
+  it('filters by station and subscribes to station-scoped SSE stream', async () => {
     const { result } = setup('drinks');
     await waitFor(() => expect(result.current.orders).toHaveLength(1));
     expect(apiFetch).toHaveBeenCalledWith('/api/kds/orders?station=drinks', expect.any(Object));
-    expect(consumeKdsStream).not.toHaveBeenCalled();
+    expect(consumeKdsStream).toHaveBeenCalledWith(expect.any(AbortSignal), expect.any(Function), 'drinks', expect.any(Function));
   });
   it('removes completed tickets absent from the next authoritative REST queue', async () => {
     const { result } = setup();
@@ -51,6 +51,33 @@ describe('useKDS authoritative session cache', () => {
     const [, snapshot] = vi.mocked(consumeKdsStream).mock.calls[0]!;
     act(() => snapshot([]));
     await waitFor(() => expect(result.current.orders).toHaveLength(0));
+  });
+  it('prunes expired cancelled alerts when subsequent SSE snapshot omits them', async () => {
+    vi.mocked(apiFetch).mockResolvedValueOnce({
+      data: [
+        ticket,
+        {
+          id: 'ORD_CANCELLED',
+          status: 'cancelled',
+          cancel_alert: true,
+          items: [{ name: 'Tea', quantity: 1 }],
+        },
+      ],
+    });
+    const { result } = setup();
+    await waitFor(() => expect(result.current.orders.map(o => o.id)).toEqual(['ORD_1', 'ORD_CANCELLED']));
+    const [, snapshot] = vi.mocked(consumeKdsStream).mock.calls[0]!;
+    act(() =>
+      snapshot([
+        {
+          id: 'ORD_1',
+          status: 'ready',
+          items: [{ product_name: 'Coffee', quantity: 1 }],
+          created_at: new Date().toISOString(),
+        },
+      ]),
+    );
+    await waitFor(() => expect(result.current.orders.map(o => o.id)).toEqual(['ORD_1']));
   });
   it('aborts old stream, removes private cache and isolates a different actor/tenant', async () => {
     const { result } = setup();
@@ -74,6 +101,36 @@ describe('useKDS authoritative session cache', () => {
     expect(result.current.orders).toHaveLength(0);
     expect(vi.mocked(consumeKdsStream).mock.calls[0]?.[0].aborted).toBe(true);
   });
+  it('reports PATCH failures per order, preserves status, and permits retry', async () => {
+    const { result } = setup();
+    await waitFor(() => expect(result.current.orders).toHaveLength(1));
+    vi.mocked(apiFetch).mockRejectedValueOnce(new Error('403 forbidden'));
+    act(() => result.current.updateStatus('ORD_1', 'served'));
+    await waitFor(() => expect(result.current.mutationErrors.ORD_1).toBe('403 forbidden'));
+    expect(result.current.orders[0]?.status).toBe('ready');
+    expect(result.current.pendingOrders.ORD_1).toBe(false);
+    vi.mocked(apiFetch).mockResolvedValue({ data: [] });
+    act(() => result.current.updateStatus('ORD_1', 'served'));
+    await waitFor(() => expect(result.current.orders).toHaveLength(0));
+    expect(result.current.mutationErrors.ORD_1).toBeUndefined();
+  });
+
+  it('blocks duplicate transitions synchronously while an order is pending', async () => {
+    const { result } = setup();
+    await waitFor(() => expect(result.current.orders).toHaveLength(1));
+    let finish!: (value: unknown) => void;
+    vi.mocked(apiFetch).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    act(() => {
+      result.current.updateStatus('ORD_1', 'served');
+      result.current.updateStatus('ORD_1', 'served');
+    });
+    await waitFor(() => expect(result.current.pendingOrders.ORD_1).toBe(true));
+    expect(vi.mocked(apiFetch).mock.calls.filter(([url]) => url.includes('/status'))).toHaveLength(1);
+    vi.mocked(apiFetch).mockResolvedValue({ data: [] });
+    await act(async () => finish({ success: true }));
+    await waitFor(() => expect(result.current.pendingOrders.ORD_1).toBe(false));
+  });
+
   it('does not complete an order after a failed ready transition', async () => {
     const { result } = setup();
     await waitFor(() => expect(result.current.orders).toHaveLength(1));

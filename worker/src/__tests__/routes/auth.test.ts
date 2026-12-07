@@ -139,7 +139,7 @@ describe('verifyEmail & registerWithVerification hardening', () => {
       prepare: (sql: string) => ({
         bind: (...args: unknown[]) => ({
           first: async () => {
-            if (sql.includes('SELECT id, code, expires_at FROM email_verifications')) {
+            if (sql.includes('FROM email_verifications')) {
               return deletedId
                 ? null
                 : { id: 'EV_1', code: '654321', expires_at: new Date(Date.now() + 600_000).toISOString() };
@@ -241,9 +241,10 @@ describe('verifyEmail & registerWithVerification hardening', () => {
     expect(devBody.success).toBe(true);
     expect(devBody.data).toEqual(
       expect.arrayContaining([
-        expect.objectContaining({ id: 'device-1', fingerprint: 'local-device-token', platform: 'mobile', isTrusted: true }),
+        expect.objectContaining({ id: 'device-1', fingerprint: '***oken', platform: 'mobile', isTrusted: true }),
       ])
     );
+    expect(JSON.stringify(devBody)).not.toContain('local-device-token');
 
     const { openApiAuthRouter } = await import('../../routes/openapi-auth');
     const ownerToken = await f.token('owner');

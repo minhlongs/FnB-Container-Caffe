@@ -52,6 +52,7 @@ function createMockD1(seedData: Record<string, any[]> = {}) {
     return fromMatch ? fromMatch[1] : null;
   }
 
+  const claimedIds = new Set<string>();
   const db = {
     prepare: vi.fn((q: string) => {
       const stmt: any = {
@@ -72,6 +73,15 @@ function createMockD1(seedData: Record<string, any[]> = {}) {
           if (!parsed || !tables[parsed.table]) return { results: [...rows] };
           const matched = rows.filter(r => matchRow(r, parsed.conditions, this._bindValues));
           return { results: matched };
+        }),
+        run: vi.fn(async function (this: any) {
+          if (/INSERT\s+OR\s+IGNORE\s+INTO\s+cron_runs/i.test(q)) {
+            const id = String(this._bindValues[0] ?? '');
+            if (claimedIds.has(id)) return { meta: { changes: 0 } };
+            claimedIds.add(id);
+            return { meta: { changes: 1 } };
+          }
+          return { meta: { changes: 1 } };
         }),
       };
       return stmt;
@@ -174,16 +184,22 @@ describe('MixpostClient', () => {
     expect(opts.headers!['Authorization' as keyof HeadersInit] || (opts.headers as Record<string, string>).Authorization).toBe('Bearer my-secret-token');
   });
 
-  test('retries once on 5xx response', async () => {
+  test('retries once on 5xx response for idempotent GET requests and does not retry POST createPost', async () => {
     mockFetchError(503, 'Service Unavailable');
 
     const { createMixpostClient, MixpostApiError } = await import('../worker/src/lib/mixpost-client.ts');
     // Use short retry delay so test completes quickly
     const client = createMixpostClient(env.MIXPOST_API_URL, env.MIXPOST_API_TOKEN, { retryDelay: 10 });
 
-    const err = await client.createPost({ accounts: [1], content: 'Test' }).catch(e => e);
-    expect(err).toBeInstanceOf(MixpostApiError);
+    const getErr = await client.listAccounts().catch(e => e);
+    expect(getErr).toBeInstanceOf(MixpostApiError);
     expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    mockFetch.mockClear();
+    mockFetchError(503, 'Service Unavailable');
+    const postErr = await client.createPost({ accounts: [1], content: 'Test' }).catch(e => e);
+    expect(postErr).toBeInstanceOf(MixpostApiError);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   }, 10000);
 
   test('throws MixpostApiError on 401', async () => {
@@ -238,6 +254,25 @@ describe('MixpostClient', () => {
     const [url] = mockFetch.mock.calls[0] as [string];
     expect(url).toContain('/api/mixpost/accounts/5');
     expect(result).toEqual({ id: 5, name: 'Instagram' });
+  });
+
+  test('createPost converts scheduledAt ISO datetime to Asia/Ho_Chi_Minh (UTC+7) date and time', async () => {
+    mockFetchResponse({ id: 77 });
+
+    const { createMixpostClient } = await import('../worker/src/lib/mixpost-client.ts');
+    const client = createMixpostClient(env.MIXPOST_API_URL, env.MIXPOST_API_TOKEN);
+
+    // 2026-08-01T18:30:00.000Z is 2026-08-02 01:30 in Vietnam (UTC+7)
+    await client.createPost({
+      accounts: [1],
+      content: 'Scheduled in Vietnam time',
+      scheduledAt: '2026-08-01T18:30:00.000Z',
+    });
+
+    const [, opts] = mockFetch.mock.calls[0] as [string, RequestInit];
+    const body = JSON.parse(opts.body as string);
+    expect(body.date).toBe('2026-08-02');
+    expect(body.time).toBe('01:30');
   });
 });
 
@@ -514,7 +549,7 @@ describe('GET /api/mixpost/posts', () => {
     mixpostRouter = (mod as any).mixpostRouter;
   }
 
-  test('proxies to Mixpost API and returns posts', async () => {
+  test('proxies to Mixpost API and returns posts when D1 table is unavailable', async () => {
     const posts = [
       { id: 10, status: 'scheduled', date: '2026-07-02' },
       { id: 11, status: 'published', date: '2026-07-01' },
@@ -522,7 +557,7 @@ describe('GET /api/mixpost/posts', () => {
     mockFetchResponse(posts);
     await mountRouter();
 
-    const res = await mixpostRouter.request('/posts', { method: 'GET' }, env);
+    const res = await mixpostRouter.request('/posts', { method: 'GET' }, { ...env, AURA_DB: undefined });
 
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -531,6 +566,17 @@ describe('GET /api/mixpost/posts', () => {
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [url] = mockFetch.mock.calls[0];
     expect(url).toContain('/api/mixpost/posts');
+  });
+
+  test('returns tenant-scoped D1 posts without falling back to unfiltered Mixpost listPosts when D1 query succeeds with zero rows', async () => {
+    await mountRouter();
+
+    const res = await mixpostRouter.request('/posts', { method: 'GET' }, env);
+
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body).toEqual({ success: true, data: [], source: 'd1' });
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 });
 
@@ -547,16 +593,18 @@ describe('autoPostDailySpecials', () => {
     });
   });
 
-  test('generates post from available products with Vietnamese content', async () => {
+  test('generates post from available products with Vietnamese content and configured store hotline', async () => {
     mockFetchResponse({ id: 101 });
     const { autoPostDailySpecials } = await loadModule();
-    await autoPostDailySpecials(env);
+    env.STORE_HOTLINE = '0909 888 777';
+    await autoPostDailySpecials(env, undefined, new Date('2026-11-23T00:00:00.000Z'));
 
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [, opts] = mockFetch.mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(opts.body as string);
     expect(body.versions[0].content[0].body).toMatch(/Aura Cafe/);
-    expect(body.versions[0].content[0].body).toMatch(/1900 1234/);
+    expect(body.versions[0].content[0].body).toMatch(/0909 888 777/);
+    expect(body.versions[0].content[0].body).not.toMatch(/1900 1234/);
     expect(body.versions[0].content[0].body).toMatch(/#MenuHangNgay/);
     expect(body.versions[0].content[0].body).toMatch(/Espresso|Cappuccino|TRA CHANH|Croissant/);
   });
@@ -564,7 +612,7 @@ describe('autoPostDailySpecials', () => {
   test('skips when no products available', async () => {
     env.AURA_DB = createMockD1({ products: [] });
     const { autoPostDailySpecials } = await loadModule();
-    await autoPostDailySpecials(env);
+    await autoPostDailySpecials(env, undefined, new Date('2026-11-23T00:00:00.000Z'));
 
     expect(mockFetch).not.toHaveBeenCalled();
   });
@@ -572,7 +620,7 @@ describe('autoPostDailySpecials', () => {
   test('skips when MIXPOST_API_URL not set', async () => {
     env.MIXPOST_API_URL = undefined;
     const { autoPostDailySpecials } = await loadModule();
-    await autoPostDailySpecials(env);
+    await autoPostDailySpecials(env, undefined, new Date('2026-11-23T00:00:00.000Z'));
 
     expect(mockFetch).not.toHaveBeenCalled();
   });
@@ -580,7 +628,7 @@ describe('autoPostDailySpecials', () => {
   test('uses accounts from MIXPOST_ACCOUNTS env var', async () => {
     mockFetchResponse({ id: 102 });
     const { autoPostDailySpecials } = await loadModule();
-    await autoPostDailySpecials(env);
+    await autoPostDailySpecials(env, undefined, new Date('2026-11-23T00:00:00.000Z'));
 
     const [, opts] = mockFetch.mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(opts.body as string);
@@ -591,7 +639,7 @@ describe('autoPostDailySpecials', () => {
     mockFetchResponse({ id: 103 });
     env.MIXPOST_ACCOUNTS = undefined;
     const { autoPostDailySpecials } = await loadModule();
-    await autoPostDailySpecials(env);
+    await autoPostDailySpecials(env, undefined, new Date('2026-11-23T00:00:00.000Z'));
 
     // No fetch call should be made — function returns early with no_accounts skip
     expect(mockFetch).not.toHaveBeenCalled();
@@ -617,7 +665,7 @@ describe('autoPostNewPromotions', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: 202 }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
 
     const { autoPostNewPromotions } = await loadModule();
-    await autoPostNewPromotions(env);
+    await autoPostNewPromotions(env, undefined, new Date('2026-11-23T01:00:00.000Z'));
 
     expect(mockFetch).toHaveBeenCalledTimes(2);
 
@@ -641,7 +689,7 @@ describe('autoPostNewPromotions', () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ id: 202 }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
 
     const { autoPostNewPromotions } = await loadModule();
-    await autoPostNewPromotions(env);
+    await autoPostNewPromotions(env, undefined, new Date('2026-11-23T01:00:00.000Z'));
 
     // Only 2 calls for active promotions, not 3
     expect(mockFetch).toHaveBeenCalledTimes(2);
@@ -654,7 +702,7 @@ describe('autoPostNewPromotions', () => {
   test('skips when no active promotions', async () => {
     env.AURA_DB = createMockD1({ promotions: inactivePromotions });
     const { autoPostNewPromotions } = await loadModule();
-    await autoPostNewPromotions(env);
+    await autoPostNewPromotions(env, undefined, new Date('2026-11-23T01:00:00.000Z'));
 
     expect(mockFetch).not.toHaveBeenCalled();
   });
@@ -662,7 +710,7 @@ describe('autoPostNewPromotions', () => {
   test('skips when Mixpost not configured', async () => {
     env.MIXPOST_API_URL = undefined;
     const { autoPostNewPromotions } = await loadModule();
-    await autoPostNewPromotions(env);
+    await autoPostNewPromotions(env, undefined, new Date('2026-11-23T01:00:00.000Z'));
 
     expect(mockFetch).not.toHaveBeenCalled();
   });
@@ -684,7 +732,7 @@ describe('autoPostWeeklyHighlights', () => {
   test('generates post with product ranking and prices', async () => {
     mockFetchResponse({ id: 301 });
     const { autoPostWeeklyHighlights } = await loadModule();
-    await autoPostWeeklyHighlights(env);
+    await autoPostWeeklyHighlights(env, undefined, new Date('2026-11-23T02:00:00.000Z'));
 
     expect(mockFetch).toHaveBeenCalledTimes(1);
     const [, opts] = mockFetch.mock.calls[0] as [string, RequestInit];
@@ -700,7 +748,7 @@ describe('autoPostWeeklyHighlights', () => {
   test('skips when no products', async () => {
     env.AURA_DB = createMockD1({ products: [] });
     const { autoPostWeeklyHighlights } = await loadModule();
-    await autoPostWeeklyHighlights(env);
+    await autoPostWeeklyHighlights(env, undefined, new Date('2026-11-23T02:00:00.000Z'));
 
     expect(mockFetch).not.toHaveBeenCalled();
   });
@@ -708,7 +756,7 @@ describe('autoPostWeeklyHighlights', () => {
   test('skips when Mixpost not configured', async () => {
     env.MIXPOST_API_URL = undefined;
     const { autoPostWeeklyHighlights } = await loadModule();
-    await autoPostWeeklyHighlights(env);
+    await autoPostWeeklyHighlights(env, undefined, new Date('2026-11-23T02:00:00.000Z'));
 
     expect(mockFetch).not.toHaveBeenCalled();
   });

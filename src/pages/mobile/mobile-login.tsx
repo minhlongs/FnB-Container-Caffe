@@ -1,9 +1,10 @@
 'use client';
 
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { API_BASE } from '@/lib/api-client';
+import { sanitizeInternalRedirect } from '@/lib/safe-redirect';
 import { useMobileAuth } from '@/hooks/use-mobile-auth';
 
 /* ── Types ────────────────────────────────────────────────────────── */
@@ -125,6 +126,7 @@ function submitStyle(disabled: boolean): React.CSSProperties {
 
 export default function MobileLogin() {
   const navigate = useNavigate();
+  const location = useLocation();
   const { t } = useTranslation();
   const { login } = useMobileAuth();
   // Unchecked-indexed-access-safe accessor: valid indices 0-3, use non-null assertion at access points
@@ -177,8 +179,8 @@ export default function MobileLogin() {
       setError('Vui lòng nhập đủ 4 chữ số PIN / Please enter 4-digit PIN');
       return;
     }
-    if (!deviceToken.trim()) {
-      setError('Vui lòng nhập mã thiết bị / Please enter device token');
+    if (deviceToken.trim().length < 8) {
+      setError('Mã thiết bị tối thiểu 8 ký tự / Device token must be at least 8 characters');
       return;
     }
     setLoading(true);
@@ -206,7 +208,13 @@ export default function MobileLogin() {
       localStorage.setItem('aura_device_token', trimmedDevice);
       localStorage.setItem('mobile_device', trimmedDevice);
       await login(data.token, staffProfile, trimmedDevice);
-      navigate('/mobile', { replace: true });
+      const rawReturn = (location.state as { from?: string } | null)?.from;
+      const sanitizedReturn = sanitizeInternalRedirect(rawReturn, '/mobile');
+      const target =
+        sanitizedReturn.startsWith('/mobile') && !sanitizedReturn.startsWith('/mobile/login')
+          ? sanitizedReturn
+          : '/mobile';
+      navigate(target, { replace: true });
     } catch {
       setError('Không kết nối được máy chủ / Server connection error');
     } finally {
@@ -233,7 +241,7 @@ export default function MobileLogin() {
         <div style={pinRow}>
           {pin.map((d, i) => (
             <input key={i} ref={refs[i]} id={`pin-${i}`}
-              type={d ? 'text' : 'password'} inputMode="numeric" maxLength={1}
+              type="password" inputMode="numeric" maxLength={1}
               style={pinBoxStyle(focusedIdx === i)}
               value={d} onChange={(e) => updatePin(i, e.target.value)}
               onFocus={() => setFocusedIdx(i)} onBlur={() => setFocusedIdx(-1)}

@@ -78,49 +78,10 @@ export function registerOrderHandlers(router: Hono<{ Bindings: Env }>): void {
         payment_status?: string | null;
         table_id?: string | null;
         tenant_id?: string | null;
+        session_id?: string | null;
       };
-      let order: OrderLookupRow | null = null;
-      try {
-        order = await db.prepare(
-          'SELECT id, COALESCE(total_amount, total, 0) AS total, status, payment_status, table_id, session_id, tenant_id FROM orders WHERE id = ?'
-        ).bind(orderId).first<OrderLookupRow>();
-      } catch {
-        try {
-          order = await db.prepare(
-            'SELECT id, COALESCE(total_amount, total, 0) AS total, status, payment_status, table_id, tenant_id FROM orders WHERE id = ?'
-          ).bind(orderId).first<OrderLookupRow>();
-        } catch {
-          order = null;
-        }
-      }
-      if (!order) {
-        try {
-          order = await db.prepare(
-            'SELECT id, COALESCE(total_amount, total, 0) AS total, status, table_id, tenant_id FROM orders WHERE id = ?'
-          ).bind(orderId).first<OrderLookupRow>();
-        } catch {
-          order = null;
-        }
-      }
-      if (!order) {
-        try {
-          order = await db.prepare(
-            'SELECT id, total, status, table_id, tenant_id FROM orders WHERE id = ?'
-          ).bind(orderId).first<OrderLookupRow>();
-        } catch {
-          try {
-            order = await db.prepare(
-              'SELECT id, total, status, tenant_id FROM orders WHERE id = ?'
-            ).bind(orderId).first<OrderLookupRow>();
-          } catch {
-            if (tenantId === 'default' || tenantId === '*') {
-              order = await db.prepare(
-                'SELECT id, total, status, table_id FROM orders WHERE id = ?'
-              ).bind(orderId).first<OrderLookupRow>();
-            }
-          }
-        }
-      }
+      const order = await db.prepare('SELECT * FROM orders WHERE id = ?')
+        .bind(orderId).first<OrderLookupRow>();
       if (
         !order ||
         !matchesTenantRow(order as unknown as Record<string, unknown>, tenantId) ||
@@ -139,130 +100,110 @@ export function registerOrderHandlers(router: Hono<{ Bindings: Env }>): void {
       }
       const orderTotal = Number(order.total_amount ?? order.total ?? 0);
       // Prevent cross-table order hijacking: reject if order is already assigned to a different table
-      if (order.table_id && String(order.table_id) !== String(session.table_id)) {
+      let sameTable = !order.table_id || String(order.table_id) === String(session.table_id);
+      if (!sameTable && session.table_id) {
+        const matchedSameTable = await db
+          .prepare(
+            "SELECT id FROM cafe_tables WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? AND (id = ? OR table_number = ?) AND (id = ? OR table_number = ?) LIMIT 1"
+          )
+          .bind(effectiveSessionTenant, String(order.table_id), String(order.table_id), String(session.table_id), String(session.table_id))
+          .first<{ id: string }>()
+          .catch(() => null);
+        sameTable = Boolean(matchedSameTable?.id);
+      }
+      if (!sameTable) {
         return c.json({ success: false, error: 'Order already attached to another table' }, 409);
       }
-      const orderHasSessionIdCol = 'session_id' in (order as unknown as Record<string, unknown>);
-      const orderSessionId = (order as unknown as { session_id?: string | null }).session_id;
+      const orderHasSessionIdCol = 'session_id' in order;
+      const orderSessionId = order.session_id;
+      if (orderSessionId && String(orderSessionId).trim() !== '' && String(orderSessionId) !== String(id)) {
+        return c.json({ success: false, error: 'Order already attached to another session' }, 409);
+      }
       const alreadyLinkedToThisSession =
         (orderSessionId && String(orderSessionId) === String(id)) ||
         ((session as unknown as { current_order_id?: string | null }).current_order_id &&
           String((session as unknown as { current_order_id?: string | null }).current_order_id) === String(orderId)) ||
         (Boolean(order.table_id) &&
-          String(order.table_id) === String(session.table_id) &&
+          sameTable &&
           (!orderHasSessionIdCol || orderSessionId === undefined) &&
-          Number((session as unknown as { order_count?: number }).order_count ?? 0) > 0 &&
+          Number(sessionRow?.order_count ?? sessionRow?.orders_count ?? 0) > 0 &&
           Number((session as unknown as { total_amount?: number }).total_amount ?? 0) >= orderTotal);
-      if (order.table_id && String(order.table_id) === String(session.table_id) && alreadyLinkedToThisSession) {
-        return c.json({
-          success: true,
-          idempotent: true,
+      const alreadyAttached = () => c.json({
+        success: true,
+        idempotent: true,
+        already_attached: true,
+        data: {
+          ...session,
+          session_id: id,
+          order_id: orderId,
+          table_id: session?.table_id,
+          order_total: orderTotal,
           already_attached: true,
-          data: {
-            ...session,
-            session_id: id,
-            order_id: orderId,
-            table_id: session.table_id,
-            order_total: orderTotal,
-            already_attached: true,
-          },
-        });
-      }
+        },
+      });
+      if (
+        (orderSessionId && String(orderSessionId) === String(id)) ||
+        (order.table_id && sameTable && alreadyLinkedToThisSession)
+      ) return alreadyAttached();
 
       const now = new Date().toISOString();
-      const allowUnscopedOrderFallback = effectiveSessionTenant === 'default' || tenantId === '*';
-      const allowUnscopedSessionFallback = effectiveSessionTenant === 'default' || tenantId === '*';
-      let attachResult: any = null;
-      if (!order.table_id) {
-        try {
-          attachResult = await db.prepare(
-            "UPDATE orders SET table_id = ?, updated_at = ? WHERE id = ? AND (table_id IS NULL OR table_id = '') AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?"
-          ).bind(session.table_id, now, orderId, effectiveSessionTenant).run();
-        } catch {
-          if (!allowUnscopedOrderFallback) {
-            return c.json({ success: false, error: 'Failed to attach order to session' }, 500);
-          }
-          attachResult = await db.prepare(
-            'UPDATE orders SET table_id = ?, updated_at = ? WHERE id = ? AND (table_id IS NULL OR table_id = \'\')'
-          ).bind(session.table_id, now, orderId).run();
-        }
-        if (attachResult?.meta && typeof attachResult.meta.changes === 'number' && attachResult.meta.changes === 0) {
-          return c.json({ success: false, error: 'Order already attached to another table' }, 409);
-        }
+      const tenantScope = " AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?";
+      const orderScope = 'tenant_id' in order ? tenantScope : '';
+      const sessionScope = sessionRow && 'tenant_id' in sessionRow ? tenantScope : '';
+      if ((!orderScope || !sessionScope) && effectiveSessionTenant !== 'default' && tenantId !== '*') {
+        return c.json({ success: false, error: 'Failed to attach order to session' }, 500);
       }
-      await db.prepare('UPDATE orders SET session_id = ? WHERE id = ?').bind(id, orderId).run().catch(() => {});
-
+      const sessionWhere = `id = ? AND table_id IS ? AND status IN ('active', 'ordering')${sessionScope}`;
+      const sessionArgs = [id, session.table_id, ...(sessionScope ? [effectiveSessionTenant] : [])];
+      const variant = sessionRow && 'order_count' in sessionRow
+        ? { counter: 'order_count', value: sessionRow.order_count }
+        : sessionRow && 'orders_count' in sessionRow
+          ? { counter: 'orders_count', value: sessionRow.orders_count }
+          : null;
+      const billSet = variant
+        ? `${variant.counter} = COALESCE(${variant.counter}, 0) + 1, total_amount = COALESCE(total_amount, 0) + ?, status = 'ordering', updated_at = ?`
+        : "current_order_id = ?, status = 'ordering'";
+      const billArgs = variant ? [orderTotal, now] : [orderId];
+      // With no order-side session column, serialize preassigned orders against the
+      // bill snapshot used by the legacy idempotency check.
+      const legacyGuard = !orderHasSessionIdCol && order.table_id
+        ? ` AND ${variant?.counter ?? 'current_order_id'} IS ?`
+        : '';
+      const guardArgs = legacyGuard ? [variant ? variant.value : sessionRow?.current_order_id ?? null] : [];
       try {
-        await db.prepare(
-          `UPDATE table_sessions
-           SET order_count = COALESCE(order_count, 0) + 1,
-               total_amount = COALESCE(total_amount, 0) + ?,
-               status = 'ordering',
-               updated_at = ?
-           WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?`
-        ).bind(orderTotal, now, id, effectiveSessionTenant).run();
+        // The claim requires an eligible session, and only this batch's claim can
+        // increment the bill. A statement error rolls both changes back in D1.
+        const [, bill] = await db.batch([
+          db.prepare(
+            `UPDATE orders SET ${orderHasSessionIdCol ? 'session_id = ?, ' : ''}table_id = ?, updated_at = ?
+             WHERE id = ? AND table_id IS ? AND status IS ?${orderScope}
+               ${'payment_status' in order ? 'AND payment_status IS ?' : ''}
+               ${orderHasSessionIdCol ? "AND (session_id IS NULL OR session_id = '')" : ''}
+               AND EXISTS (SELECT 1 FROM table_sessions WHERE ${sessionWhere}${legacyGuard})`,
+          ).bind(...(orderHasSessionIdCol ? [id] : []), order.table_id || session.table_id, now,
+            orderId, order.table_id ?? null, order.status,
+            ...(orderScope ? [effectiveSessionTenant] : []),
+            ...('payment_status' in order ? [order.payment_status ?? null] : []), ...sessionArgs, ...guardArgs),
+          db.prepare(`UPDATE table_sessions SET ${billSet} WHERE ${sessionWhere}${legacyGuard} AND changes() = 1`)
+            .bind(...billArgs, ...sessionArgs, ...guardArgs),
+        ]);
+        if (!bill || !bill.success) {
+          return c.json({ success: false, error: 'Failed to update table session' }, 500);
+        }
+        if (bill.meta.changes === 0) {
+          const latest = await db.prepare(`SELECT * FROM orders WHERE id = ?${orderScope}`)
+            .bind(orderId, ...(orderScope ? [effectiveSessionTenant] : [])).first<OrderLookupRow>();
+          if (latest?.session_id === id) return alreadyAttached();
+          if (latest?.session_id) {
+            return c.json({ success: false, error: 'Order already attached to another session' }, 409);
+          }
+          if (latest?.table_id && latest.table_id !== (order.table_id || session.table_id)) {
+            return c.json({ success: false, error: 'Order already attached to another table' }, 409);
+          }
+          return c.json({ success: false, error: 'Session is not accepting orders' }, 409);
+        }
       } catch {
-        let updatedCurrentOrder = false;
-        try {
-          await db.prepare(
-            `UPDATE table_sessions
-             SET orders_count = COALESCE(orders_count, 0) + 1,
-                 total_amount = COALESCE(total_amount, 0) + ?,
-                 status = 'ordering',
-                 updated_at = ?
-             WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?`
-          ).bind(orderTotal, now, id, effectiveSessionTenant).run();
-          updatedCurrentOrder = true;
-        } catch {
-          try {
-            await db.prepare(
-              `UPDATE table_sessions
-               SET current_order_id = ?,
-                   status = 'ordering'
-               WHERE id = ? AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?`
-            ).bind(orderId, id, effectiveSessionTenant).run();
-            updatedCurrentOrder = true;
-          } catch {
-            updatedCurrentOrder = false;
-          }
-        }
-        if (!updatedCurrentOrder) {
-          if (!allowUnscopedSessionFallback) {
-            return c.json({ success: false, error: 'Failed to update table session' }, 500);
-          }
-          try {
-            await db.prepare(
-              `UPDATE table_sessions
-               SET order_count = COALESCE(order_count, 0) + 1,
-                   total_amount = COALESCE(total_amount, 0) + ?,
-                   status = 'ordering',
-                   updated_at = ?
-               WHERE id = ?`
-            ).bind(orderTotal, now, id).run();
-          } catch {
-            try {
-              await db.prepare(
-                `UPDATE table_sessions
-                 SET orders_count = COALESCE(orders_count, 0) + 1,
-                     total_amount = COALESCE(total_amount, 0) + ?,
-                     status = 'ordering',
-                     updated_at = ?
-                 WHERE id = ?`
-              ).bind(orderTotal, now, id).run();
-            } catch {
-              try {
-                await db.prepare(
-                  `UPDATE table_sessions
-                   SET current_order_id = ?,
-                       status = 'ordering'
-                   WHERE id = ?`
-                ).bind(orderId, id).run();
-              } catch {
-                // table_sessions schema variation
-              }
-            }
-          }
-        }
+        return c.json({ success: false, error: 'Failed to update table session' }, 500);
       }
 
       if (c.env?.AUTH_KV) {
@@ -352,8 +293,21 @@ export function registerOrderHandlers(router: Hono<{ Bindings: Env }>): void {
       }
     }
 
+    const parseNormalizedTimestampMs = (raw: unknown): number | null => {
+      if (typeof raw !== 'string') return null;
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(trimmed)
+        ? `${trimmed.replace(' ', 'T')}Z`
+        : trimmed.includes('T') && !/(Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)
+          ? `${trimmed}Z`
+          : trimmed;
+      const ms = Date.parse(normalized);
+      return Number.isNaN(ms) ? null : ms;
+    };
+
     const effectiveSession: TableSessionRecord = session ?? currentSession;
-    const effectiveOpenedAt = effectiveSession.opened_at || effectiveSession.started_at || effectiveSession.created_at || null;
+    const effectiveOpenedAt = effectiveSession.started_at || effectiveSession.opened_at || effectiveSession.created_at || null;
     let effectiveSessionTenant = '';
     const rawSessionTenant = typeof effectiveSession.tenant_id === 'string' ? effectiveSession.tenant_id.trim() : '';
     if (rawSessionTenant && rawSessionTenant !== '*' && rawSessionTenant.toLowerCase() !== 'hq') {
@@ -373,14 +327,59 @@ export function registerOrderHandlers(router: Hono<{ Bindings: Env }>): void {
     if (effectiveOpenedAt) {
       try {
         const res = await db.prepare(
-          "SELECT * FROM orders WHERE table_id = (SELECT table_id FROM table_sessions WHERE id = ?) AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 200"
-        ).bind(id, effectiveSessionTenant, effectiveOpenedAt).all<Record<string, unknown>>();
+          `SELECT * FROM orders
+           WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
+             AND (
+               session_id = ?
+               OR (
+                 (session_id IS NULL OR TRIM(session_id) = '')
+                 AND table_id = (SELECT table_id FROM table_sessions WHERE id = ?)
+                 AND julianday(created_at) >= julianday(?)
+               )
+             )
+           ORDER BY created_at DESC LIMIT 200`
+        ).bind(effectiveSessionTenant, id, id, effectiveOpenedAt).all<Record<string, unknown>>();
         results = res.results || [];
       } catch {
         try {
           const res = await db.prepare(
-            'SELECT * FROM orders WHERE table_id = (SELECT table_id FROM table_sessions WHERE id = ?) AND created_at >= ? ORDER BY created_at DESC LIMIT 200'
-          ).bind(id, effectiveOpenedAt).all<Record<string, unknown>>();
+            "SELECT * FROM orders WHERE table_id = (SELECT table_id FROM table_sessions WHERE id = ?) AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? AND julianday(created_at) >= julianday(?) ORDER BY created_at DESC LIMIT 200"
+          ).bind(id, effectiveSessionTenant, effectiveOpenedAt).all<Record<string, unknown>>();
+          results = res.results || [];
+        } catch {
+          try {
+            const res = await db.prepare(
+              'SELECT * FROM orders WHERE table_id = (SELECT table_id FROM table_sessions WHERE id = ?) AND julianday(created_at) >= julianday(?) ORDER BY created_at DESC LIMIT 200'
+            ).bind(id, effectiveOpenedAt).all<Record<string, unknown>>();
+            results = res.results || [];
+          } catch {
+            const res = await db.prepare(
+              'SELECT * FROM orders WHERE table_id = (SELECT table_id FROM table_sessions WHERE id = ?) ORDER BY created_at DESC LIMIT 200'
+            ).bind(id).all<Record<string, unknown>>();
+            results = res.results || [];
+          }
+        }
+      }
+    } else {
+      try {
+        const res = await db.prepare(
+          `SELECT * FROM orders
+           WHERE COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ?
+             AND (
+               session_id = ?
+               OR (
+                 (session_id IS NULL OR TRIM(session_id) = '')
+                 AND table_id = (SELECT table_id FROM table_sessions WHERE id = ?)
+               )
+             )
+           ORDER BY created_at DESC LIMIT 200`
+        ).bind(effectiveSessionTenant, id, id).all<Record<string, unknown>>();
+        results = res.results || [];
+      } catch {
+        try {
+          const res = await db.prepare(
+            "SELECT * FROM orders WHERE table_id = (SELECT table_id FROM table_sessions WHERE id = ?) AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? ORDER BY created_at DESC LIMIT 200"
+          ).bind(id, effectiveSessionTenant).all<Record<string, unknown>>();
           results = res.results || [];
         } catch {
           const res = await db.prepare(
@@ -389,28 +388,23 @@ export function registerOrderHandlers(router: Hono<{ Bindings: Env }>): void {
           results = res.results || [];
         }
       }
-    } else {
-      try {
-        const res = await db.prepare(
-          "SELECT * FROM orders WHERE table_id = (SELECT table_id FROM table_sessions WHERE id = ?) AND COALESCE(NULLIF(TRIM(tenant_id), ''), 'default') = ? ORDER BY created_at DESC LIMIT 200"
-        ).bind(id, effectiveSessionTenant).all<Record<string, unknown>>();
-        results = res.results || [];
-      } catch {
-        const res = await db.prepare(
-          'SELECT * FROM orders WHERE table_id = (SELECT table_id FROM table_sessions WHERE id = ?) ORDER BY created_at DESC LIMIT 200'
-        ).bind(id).all<Record<string, unknown>>();
-        results = res.results || [];
-      }
     }
+
+    const openedMs = parseNormalizedTimestampMs(effectiveOpenedAt);
+    const closedMs = parseNormalizedTimestampMs(effectiveSession.closed_at);
 
     const scoped = (results || []).filter((o) => {
       if (!matchesTenantRow(o, tenantId) || !matchesTenantRow(o, effectiveSessionTenant)) return false;
-      const createdTs = o.created_at ? String(o.created_at) : '';
-      if (effectiveOpenedAt && createdTs) {
-        if (createdTs < String(effectiveOpenedAt)) return false;
+      const orderSessionId = typeof o.session_id === 'string' ? o.session_id.trim() : '';
+      if (orderSessionId) {
+        return orderSessionId === id;
       }
-      if (session?.closed_at && createdTs) {
-        if (createdTs > String(session.closed_at)) return false;
+      const createdMs = parseNormalizedTimestampMs(o.created_at);
+      if (openedMs !== null && createdMs !== null && createdMs < openedMs) {
+        return false;
+      }
+      if (closedMs !== null && createdMs !== null && createdMs > closedMs) {
+        return false;
       }
       return true;
     });
